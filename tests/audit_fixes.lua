@@ -80,6 +80,67 @@ print(
 )
 
 do
+    local ex = dofile(ROOT .. 'examples/two-arrays.lua')
+    local a, b = table.unpack(ex.cfg.arrays)
+    local aNodes, bNodes = a.nodes, b.nodes
+    a.nodes, b.nodes = {}, {}
+    local hidden = {}
+    local list = ex.component.list
+    ex.component.list = function(...)
+        local nextDevice = list(...)
+        return function()
+            local address, kind
+            repeat
+                address, kind = nextDevice()
+            until not address or not hidden[address]
+            return address, kind
+        end
+    end
+    local editor = F.new(newUI({ 160, 50 }), ex.cfg, ex.component, {})
+    editor:act('tab:3')
+    local bind = 'field:' .. field(editor, '绑定未分配节点').index
+    click(editor, bind)
+    assert(not editor.popup and #a.nodes == 0 and editor.message:find('32', 1, true))
+    click(editor, 'select:2')
+    hidden[b.address] = true
+    click(editor, bind)
+    assert(editor:object().value == a and #a.nodes == 0 and #b.nodes == 0)
+    click(editor, 'refresh')
+    assert(#editor:objects() == 1 and editor:object().value == a)
+    click(editor, bind)
+    assert(#a.nodes == 0 and editor.message:find('32', 1, true))
+    for _, n in ipairs(bNodes) do
+        hidden[n.address] = true
+    end
+    click(editor, 'refresh')
+    click(editor, bind)
+    assert(U.equal(a.nodes, aNodes) and #b.nodes == 0 and #ex.cfg.arrays == 2)
+    hidden = {}
+    click(editor, 'refresh')
+    click(editor, 'select:2')
+    click(editor, bind)
+    assert(U.equal(b.nodes, bNodes))
+
+    -- Removing an earlier row keeps the current array and its manual picker.
+    click(editor, 'field:' .. field(editor, '关联的传送节点：16 个').index)
+    hidden[a.address] = true
+    click(editor, 'refresh')
+    assert(#editor:objects() == 1 and editor:object().value == b and editor.popup)
+    hidden[a.address], hidden[b.address] = nil, true
+    click(editor, 'refresh')
+    assert(editor:object().value == a and not editor.popup and not editor.edit)
+    hidden[a.address] = true
+    click(editor, 'refresh')
+    assert(#editor:objects() == 0 and not editor:object())
+    hidden = {}
+    click(editor, 'refresh')
+    assert(#editor:objects() == 2 and U.equal(a.nodes, aNodes) and U.equal(b.nodes, bNodes))
+end
+print(
+    '  PASS two-array disconnect, live list, explicit one-click retry, stable selection and reconnect'
+)
+
+do
     local ex = dofile(ROOT .. 'examples/shared-bees.lua')
     local cfg, a = ex.cfg, ex.cfg.arrays[1]
     cfg.arrays[2].enabled = false
@@ -193,11 +254,9 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     local otherNodes = ex.cfg.arrays[2].nodes
     ex.cfg.arrays[2].nodes = {}
     editor:activate(field(editor, '绑定未分配节点'))
-    assert(editor.popup and writes == 1)
+    assert(not editor.popup and writes == 1)
     assert(editor.message:find('未分配节点超过本阵列剩余位置', 1, true))
     ex.cfg.arrays[2].nodes = otherNodes
-    click(editor, 'back')
-
     editor:activate(field(editor, '算力奇点等待阈值（秒）'))
     editor:event('clipboard', 'keyboard', 'bad')
     click(editor, 'confirm-edit')

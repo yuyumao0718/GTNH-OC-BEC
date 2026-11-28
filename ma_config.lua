@@ -151,29 +151,31 @@ function C.scan(component, cfg)
     table.sort(devices, function(a, b)
         return a.address < b.address
     end)
-    for _, what in ipairs({ { 'arrays', 'multi.bec.assembler' } }) do
-        local spec
-        for _, s in ipairs(C.schema) do
-            if s.key == what[1] then
-                spec = s
-            end
+    local fields
+    for _, s in ipairs(C.schema) do
+        if s.key == 'arrays' then
+            fields = s.fields
+            break
         end
-        local have = {}
-        for _, x in ipairs(cfg[what[1]]) do
-            have[x.address] = true
-        end
-        for _, d in ipairs(devices) do
-            if d.name == what[2] and not have[d.address] then
-                local x = C.newRecord(spec.fields)
+    end
+    local saved, online = {}, {}
+    for _, a in ipairs(cfg.arrays) do
+        saved[a.address] = true
+    end
+    for _, d in ipairs(devices) do
+        if C.matches(d, 'assembler') then
+            online[d.address] = true
+            if not saved[d.address] then
+                local x = C.newRecord(fields)
                 x.address = d.address
                 if #cfg.beePools == 1 then
                     x.beePool = cfg.beePools[1].id
                 end
-                cfg[what[1]][#cfg[what[1]] + 1] = x
+                cfg.arrays[#cfg.arrays + 1] = x
             end
         end
     end
-    return devices
+    return devices, online
 end
 
 function C.matches(d, kind)
@@ -212,7 +214,11 @@ function C.bindNodes(cfg, array, devices)
     local nodes = C.unboundNodes(cfg, devices)
     if #array.nodes + #nodes > 16 then
         return false,
-            '未分配节点超过本阵列剩余位置；请只接入本阵列节点，或逐个选择'
+            string.format(
+                '未分配节点超过本阵列剩余位置：在线未分配 %d 个，可再绑定 %d 个。请断开其他阵列的节点后重试，或点“关联的传送节点”手选。',
+                #nodes,
+                16 - #array.nodes
+            )
     end
     for _, n in ipairs(nodes) do
         array.nodes[#array.nodes + 1] = { address = n.address }

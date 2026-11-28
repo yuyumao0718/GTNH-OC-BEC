@@ -780,7 +780,7 @@ test(
         local scans = 0
         C.scan = function()
             scans = scans + 1
-            return editor.devices
+            return editor.devices, editor.onlineArrays
         end
         editor:doorPicker(b)
         editor:act('refresh')
@@ -1142,6 +1142,7 @@ test('array list keeps the selected name and node count together across page bou
             local a = U.copy(ex.cfg.arrays[1])
             a.address = 'array-' .. i
             ex.cfg.arrays[i] = a
+            editor.onlineArrays[a.address] = true
         end
         editor:act('tab:3')
         for i = 1, 37 do

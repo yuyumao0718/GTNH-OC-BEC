@@ -435,29 +435,31 @@ function C.scan(component, cfg)
     table.sort(devices, function(a, b)
         return a.address < b.address
     end)
-    for _, what in ipairs({ { 'arrays', 'multi.bec.assembler' } }) do
-        local spec
-        for _, s in ipairs(C.schema) do
-            if s.key == what[1] then
-                spec = s
-            end
+    local fields
+    for _, s in ipairs(C.schema) do
+        if s.key == 'arrays' then
+            fields = s.fields
+            break
         end
-        local have = {}
-        for _, x in ipairs(cfg[what[1]]) do
-            have[x.address] = true
-        end
-        for _, d in ipairs(devices) do
-            if d.name == what[2] and not have[d.address] then
-                local x = C.newRecord(spec.fields)
+    end
+    local saved, online = {}, {}
+    for _, a in ipairs(cfg.arrays) do
+        saved[a.address] = true
+    end
+    for _, d in ipairs(devices) do
+        if C.matches(d, 'assembler') then
+            online[d.address] = true
+            if not saved[d.address] then
+                local x = C.newRecord(fields)
                 x.address = d.address
                 if #cfg.beePools == 1 then
                     x.beePool = cfg.beePools[1].id
                 end
-                cfg[what[1]][#cfg[what[1]] + 1] = x
+                cfg.arrays[#cfg.arrays + 1] = x
             end
         end
     end
-    return devices
+    return devices, online
 end
 
 function C.matches(d, kind)
@@ -496,7 +498,11 @@ function C.bindNodes(cfg, array, devices)
     local nodes = C.unboundNodes(cfg, devices)
     if #array.nodes + #nodes > 16 then
         return false,
-            '未分配节点超过本阵列剩余位置；请只接入本阵列节点，或逐个选择'
+            string.format(
+                '未分配节点超过本阵列剩余位置：在线未分配 %d 个，可再绑定 %d 个。请断开其他阵列的节点后重试，或点“关联的传送节点”手选。',
+                #nodes,
+                16 - #array.nodes
+            )
     end
     for _, n in ipairs(nodes) do
         array.nodes[#array.nodes + 1] = { address = n.address }
@@ -2336,7 +2342,7 @@ function F.new(ui, cfg, component, save)
     if #cfg.channels == 0 then
         self:record('channels')
     end
-    self.devices = ui.C.scan(component, cfg)
+    self:scanDevices()
     self.fluidRows = {}
     if #cfg.beePools == 1 then
         for _, a in ipairs(cfg.arrays) do
@@ -2361,6 +2367,24 @@ function F:changed()
         self.save.draft(self.cfg)
     end
     self.message = '修改已暂存；按 S 校验并保存后生效'
+end
+
+function F:scanDevices()
+    local selected = self.tab == 3 and self:object()
+    self.devices, self.onlineArrays = self.ui.C.scan(self.component, self.cfg)
+    if selected then
+        for i, o in ipairs(self:objects()) do
+            if o.value == selected.value then
+                self.pos = i
+                return true
+            end
+        end
+        self:openTab(3)
+        self.edit = nil
+        self.message = '刚才选择的观测阵列已断开'
+        return false
+    end
+    return true
 end
 
 function F:record(section)
@@ -2555,7 +2579,9 @@ function F:objects()
         end
     elseif self.tab == 3 then
         for i, a in ipairs(self.cfg.arrays) do
-            add('array', a, '阵列：' .. (a.name or tostring(i)))
+            if self.onlineArrays[a.address] then
+                add('array', a, '阵列：' .. (a.name or tostring(i)))
+            end
         end
     else
         add('channel', self.cfg.channels[1], '公共原料子网')
@@ -2716,8 +2742,9 @@ function F:form(fluidIndex)
         action(
             '麦克斯韦门：' .. (x.diode ~= '' and x.diode:sub(1, 12) or '未绑定'),
             function()
-                self.devices = self.ui.C.scan(self.component, self.cfg)
-                self:doorPicker(x)
+                if self:scanDevices() then
+                    self:doorPicker(x)
+                end
             end
         )
         title('全局加工设置（所有阵列共用）')
@@ -2895,12 +2922,12 @@ function F:nodePicker(a)
 end
 
 function F:bindNodes(a)
-    self.devices = self.ui.C.scan(self.component, self.cfg)
+    if not self:scanDevices() then
+        return
+    end
     local count = #a.nodes
     local ok, message = self.ui.C.bindNodes(self.cfg, a, self.devices)
-    if not ok then
-        self:nodePicker(a)
-    elseif #a.nodes ~= count then
+    if ok and #a.nodes ~= count then
         self:changed()
     end
     self.message = message
@@ -3211,7 +3238,9 @@ function F:act(action, button)
             return
         end
         local count = #self.cfg.arrays
-        self.devices = self.ui.C.scan(self.component, self.cfg)
+        if not self:scanDevices() then
+            return
+        end
         local popup = self.popup
         if popup and popup.reopen then
             self.popup = nil
@@ -3826,7 +3855,9 @@ function F:draw()
             end
         end
         if #rows == 0 then
-            ui:put(x, 6, '请先添加配置，或按 F 刷新设备', width, ink.dim)
+            local hint = self.tab == 3 and '未发现在线观测阵列，接入后按 F 刷新'
+                or '请先添加配置，或按 F 刷新设备'
+            ui:put(x, 6, hint, width, ink.dim)
         end
         if self.edit then
             ui:control('confirm-edit', x, b.status, '确认')
