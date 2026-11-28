@@ -78,10 +78,12 @@ cfg.channels = {
     },
 }
 local component = {}
-function component.list()
+function component.list(kind)
     local keys = {}
-    for key in pairs(devices) do
-        keys[#keys + 1] = key
+    for key, device in pairs(devices) do
+        if not kind or device.kind == kind then
+            keys[#keys + 1] = key
+        end
     end
     table.sort(keys)
     local i = 0

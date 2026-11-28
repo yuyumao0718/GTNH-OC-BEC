@@ -533,6 +533,24 @@ function C.connectedArrays(cfg, component, kinds)
     return arrays
 end
 
+function C.bindingIds(arrays, feeds)
+    local inventoryIds, poolIds = {}, {}
+    for _, a in ipairs(arrays) do
+        poolIds[a.beePool] = true
+        inventoryIds[a.loadPort], inventoryIds[a.unloadPort] = true, true
+        for _, b in ipairs(a.beeBoxes) do
+            inventoryIds[b.inventory] = true
+        end
+    end
+    for _, f in ipairs(feeds) do
+        inventoryIds[f.io] = true
+        for _, c in ipairs(f.cells) do
+            inventoryIds[c.inventory] = true
+        end
+    end
+    return inventoryIds, poolIds
+end
+
 function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
@@ -562,20 +580,7 @@ function C.validate(cfg, component, U, progress)
     local kinds = {}
     checked.arrays = C.connectedArrays(cfg, component, kinds)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
-    local inventoryIds, poolIds = {}, {}
-    for _, a in ipairs(checked.arrays) do
-        poolIds[a.beePool] = true
-        inventoryIds[a.loadPort], inventoryIds[a.unloadPort] = true, true
-        for _, b in ipairs(a.beeBoxes) do
-            inventoryIds[b.inventory] = true
-        end
-    end
-    for _, f in ipairs(cfg.feeds) do
-        inventoryIds[f.io] = true
-        for _, c in ipairs(f.cells) do
-            inventoryIds[c.inventory] = true
-        end
-    end
+    local inventoryIds, poolIds = C.bindingIds(checked.arrays, cfg.feeds)
     local function referenced(list, ids)
         local result = {}
         for _, value in ipairs(list) do
@@ -2735,15 +2740,17 @@ function F:form(fluidIndex)
                     return p and p[key] or (key == 'side' and 0 or '')
                 end
             end
-            virtual('蜂群转运器', 'choice', common('load', 'transposer'), function(v)
+            virtual('蜂群转运器', 'beeTransposer', common('load', 'transposer'), function(v)
                 for _, mode in ipairs({ 'load', 'unload' }) do
                     self:beePort(x, mode, true).transposer = v
                 end
                 for _, box in ipairs(self:boxes(pool)) do
-                    local b = self:beeBox(x, box, true)
-                    self:inventory(b.inventory).transposer = v
+                    self:beeBox(x, box, true)
                 end
-            end, 'device:transposer')
+                for _, box in ipairs(x.beeBoxes) do
+                    self:inventory(box.inventory).transposer = v
+                end
+            end)
             for _, spec in ipairs({ { 'load', '装载' }, { 'unload', '回收' } }) do
                 local mode = spec[1]
                 virtual(spec[2] .. ' ME-IO 端口方向', 'side', common(mode, 'side'), function(v)
@@ -2922,6 +2929,39 @@ function F:doorPicker(a)
     }
 end
 
+function F:beeTransposerPicker(f, bindSingle)
+    local cfg = self.cfg
+    local boundIds = self.ui.C.bindingIds(cfg.arrays, cfg.feeds)
+    local used = {}
+    for _, inv in ipairs(cfg.inventories) do
+        if boundIds[inv.id] then
+            used[inv.transposer] = true
+        end
+    end
+    local options = {}
+    for address in self.component.list('transposer', true) do
+        if not used[address] then
+            options[#options + 1] = { value = address, label = address }
+        end
+    end
+    if bindSingle and #options == 1 then
+        f.set(options[1].value)
+        self:changed()
+        return
+    end
+    table.sort(options, function(a, b)
+        return a.value < b.value
+    end)
+    self.popup = {
+        title = '选择未分配的蜂群转运器',
+        empty = '没有未分配的转运器。接入新转运器后按 F 刷新。',
+        options = options,
+        page = 1,
+        beeTransposer = f,
+        choose = f.set,
+    }
+end
+
 function F:patternPicker(c)
     local options = {}
     for _, d in ipairs(self.devices) do
@@ -3014,6 +3054,8 @@ function F:activate(f, button)
     elseif f.kind == 'boolean' then
         f.set(not f.get())
         self:changed()
+    elseif f.kind == 'beeTransposer' then
+        self:beeTransposerPicker(f, f.get() == '')
     elseif f.kind == 'choice' or f.kind == 'side' then
         local options = f.kind == 'side' and {} or self.ui:choices(f, self.cfg, self.devices)
         if f.kind == 'side' then
@@ -3164,6 +3206,10 @@ function F:act(action, button)
             self.message = tostring(err):gsub('^.-:%d+: ', '')
         end
     elseif action == 'refresh' then
+        if self.popup and self.popup.beeTransposer then
+            self:beeTransposerPicker(self.popup.beeTransposer)
+            return
+        end
         local count = #self.cfg.arrays
         self.devices = self.ui.C.scan(self.component, self.cfg)
         local popup = self.popup
@@ -3412,6 +3458,9 @@ function F:value(f)
         return self.ui:recordName(self.cfg, f.source, v)
     end
     if v == nil or v == '' then
+        if f.kind == 'beeTransposer' then
+            return '绑定未分配转运器'
+        end
         return f.default or '未选择'
     end
     return type(v) == 'number' and self.ui.exact(v) or tostring(v)

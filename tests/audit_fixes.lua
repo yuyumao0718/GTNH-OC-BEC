@@ -79,6 +79,92 @@ print(
     '  PASS physical ME-IO aliases are rejected across arrays and precache; shared pools remain valid'
 )
 
+do
+    local ex = dofile(ROOT .. 'examples/shared-bees.lua')
+    local cfg, a = ex.cfg, ex.cfg.arrays[1]
+    cfg.arrays[2].enabled = false
+    for _, inv in ipairs(cfg.inventories) do
+        if inv.transposer == 'TA' then
+            inv.transposer = ''
+        end
+    end
+    table.insert(cfg.inventories, { id = 'unused', transposer = 'TA', side = 5 })
+    local writes, fullScans = 0, 0
+    local visible = { 'TB', 'TF' }
+    local list = ex.component.list
+    ex.component.list = function(kind, exact)
+        if not kind then
+            fullScans = fullScans + 1
+            return list()
+        end
+        assert(kind == 'transposer' and exact)
+        local i = 0
+        return function()
+            i = i + 1
+            return visible[i]
+        end
+    end
+    local editor = F.new(newUI({ 160, 50 }), cfg, ex.component, {
+        draft = function()
+            writes = writes + 1
+        end,
+    })
+    editor:act('tab:3')
+    local f = field(editor, '蜂群转运器')
+    local button = 'field:' .. f.index
+    assert(editor:value(f) == '绑定未分配转运器')
+    click(editor, button)
+    assert(#editor.popup.options == 0 and writes == 0)
+    table.insert(visible, 'TE')
+    table.insert(visible, 'TA')
+    click(editor, 'back')
+    click(editor, button)
+    assert(#editor.popup.options == 2 and editor.popup.options[1].value == 'TA')
+    assert(f.get() == '' and writes == 0)
+    table.remove(visible, 3)
+    click(editor, 'refresh')
+    assert(#editor.popup.options == 1 and f.get() == '' and writes == 0)
+    click(editor, 'back')
+    click(editor, button)
+    assert(not editor.popup and editor:value(f) == 'TA' and writes == 1)
+    assert(editor:inventory(a.unloadPort).transposer == 'TA')
+    for _, box in ipairs(a.beeBoxes) do
+        assert(editor:inventory(box.inventory).transposer == 'TA')
+    end
+    -- A box connection from a previous pool still belongs to this array.
+    table.insert(cfg.inventories, { id = 'old-box', transposer = 'TA', side = 4 })
+    table.insert(a.beeBoxes, { box = 3, inventory = 'old-box' })
+    table.insert(visible, 'TD')
+    click(editor, button)
+    assert(#editor.popup.options == 1 and editor.popup.options[1].value == 'TD')
+    assert(f.get() == 'TA' and writes == 1)
+    table.insert(visible, 'TC')
+    click(editor, 'refresh')
+    assert(#editor.popup.options == 2 and editor.popup.options[1].value == 'TC')
+    click(editor, 'pick:1')
+    assert(f.get() == 'TC' and writes == 2)
+    assert(editor:inventory('old-box').transposer == 'TC' and editor:inventory('old-box').side == 4)
+    click(editor, button)
+    assert(#editor.popup.options == 2 and editor.popup.options[1].value == 'TA')
+    assert(fullScans == 1)
+    click(editor, 'back')
+    editor:act('tab:1')
+    for i, o in ipairs(editor:objects()) do
+        if o.kind == 'feed' then
+            editor:act('select:' .. i)
+            break
+        end
+    end
+    editor.devices = { { address = 'TB', kind = 'transposer' } }
+    local fluid = field(editor, '流体转运器')
+    click(editor, 'field:' .. fluid.index)
+    assert(#editor.popup.options == 1 and editor.popup.options[1].value == 'TB')
+    assert(fluid.get() == 'TF' and writes == 2)
+end
+print(
+    '  PASS array-only free transposer selection, live refresh, rebind and unchanged manual fluid selection'
+)
+
 for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     local ex = dofile(ROOT .. 'examples/shared-bees.lua')
     local ui = newUI(size)

@@ -249,6 +249,24 @@ function C.connectedArrays(cfg, component, kinds)
     return arrays
 end
 
+function C.bindingIds(arrays, feeds)
+    local inventoryIds, poolIds = {}, {}
+    for _, a in ipairs(arrays) do
+        poolIds[a.beePool] = true
+        inventoryIds[a.loadPort], inventoryIds[a.unloadPort] = true, true
+        for _, b in ipairs(a.beeBoxes) do
+            inventoryIds[b.inventory] = true
+        end
+    end
+    for _, f in ipairs(feeds) do
+        inventoryIds[f.io] = true
+        for _, c in ipairs(f.cells) do
+            inventoryIds[c.inventory] = true
+        end
+    end
+    return inventoryIds, poolIds
+end
+
 function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
@@ -278,20 +296,7 @@ function C.validate(cfg, component, U, progress)
     local kinds = {}
     checked.arrays = C.connectedArrays(cfg, component, kinds)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
-    local inventoryIds, poolIds = {}, {}
-    for _, a in ipairs(checked.arrays) do
-        poolIds[a.beePool] = true
-        inventoryIds[a.loadPort], inventoryIds[a.unloadPort] = true, true
-        for _, b in ipairs(a.beeBoxes) do
-            inventoryIds[b.inventory] = true
-        end
-    end
-    for _, f in ipairs(cfg.feeds) do
-        inventoryIds[f.io] = true
-        for _, c in ipairs(f.cells) do
-            inventoryIds[c.inventory] = true
-        end
-    end
+    local inventoryIds, poolIds = C.bindingIds(checked.arrays, cfg.feeds)
     local function referenced(list, ids)
         local result = {}
         for _, value in ipairs(list) do
