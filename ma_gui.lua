@@ -779,25 +779,15 @@ function G:arrayPanel(e, x, top, width, bottom)
                 '#' .. i .. '  ' .. amount(n.parallel) .. ' 并行 T' .. (n.tier or '-'),
                 width
             )
-            if n.fast then
-                self:put(
-                    x,
-                    y + 1,
-                    e.errors[a.address] and '已暂停' or '快速加工',
-                    width,
-                    ink.cyan
-                )
-            else
-                local status = e.errors[a.address] and '已暂停'
-                    or not tier and '等蜂群'
-                    or n.tier and n.tier > tier and '等T' .. n.tier
-                    or '加工'
-                local color = status == '加工' and ink.cyan or ink.amber
-                local ratio = math.min(1, n.progress / n.length)
-                self:bar(x, y + 1, width - 16, ratio, color)
-                self:put(x + width - 15, y + 1, string.format('%5.1f%%', ratio * 100), 6, color)
-                self:put(x + width - 8, y + 1, status, 8, color)
-            end
+            local status = e.errors[a.address] and '已暂停'
+                or not tier and '等蜂群'
+                or n.tier and n.tier > tier and '等T' .. n.tier
+                or '加工'
+            local color = status == '加工' and ink.cyan or ink.amber
+            local ratio = math.min(1, n.progress / n.length)
+            self:bar(x, y + 1, width - 16, ratio, color)
+            self:put(x + width - 15, y + 1, string.format('%5.1f%%', ratio * 100), 6, color)
+            self:put(x + width - 8, y + 1, status, 8, color)
         else
             local status = '空闲'
             if worker then

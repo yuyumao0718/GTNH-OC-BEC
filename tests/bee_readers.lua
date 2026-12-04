@@ -77,7 +77,7 @@ do
 
     faults['a1:n2'] = 'zero'
     change(w, a, 2)
-    assert(w.e.beeNodes.a1 == 3 and w.state.arrays.a1.counts[2] == 32)
+    assert(w.e.beeNodes.a1 == 3 and w.e.provided.a1 == 2)
     local before = U.copy(calls)
     faults['a1:n2'] = nil
     change(w, a, nil)
@@ -153,7 +153,7 @@ for _, fault in ipairs({ 'none', 'zero' }) do
     faults['a1:n1'] = fault
     w.boot()
     assert(w.e.beeNodes.a1 == 2 and w.e.provided.a1 == 1)
-    assert(w.state.arrays.a1.lease[1] and w.state.arrays.a1.counts[1] == 32)
+    assert(w.state.arrays.a1.lease[1])
     assert(calls['a1:n1'].tier == 1 and calls['a1:n2'].count == 1)
     change(w, a, nil)
     faults['a1:n1'] = nil

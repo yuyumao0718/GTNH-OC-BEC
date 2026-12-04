@@ -162,16 +162,16 @@ do
         error('bee change did not complete')
     end
     change(1)
-    assert(w.state.arrays.a1.counts[1] == 13, 'effective count differs from physical cell contents')
+    assert(w.e.effective['a1:1:32'] == 13, 'effective count differs from physical cell contents')
     change(nil)
     reads = 0
     change(1)
-    assert(reads == 0 and w.state.arrays.a1.counts[1] == 13)
+    assert(reads == 0 and w.e.effective['a1:1:32'] == 13)
     change(nil)
     w.boot(U.copy(w.saved))
     reads = 0
     change(1)
-    assert(reads > 0 and w.state.arrays.a1.counts[1] == 13)
+    assert(reads > 0 and w.e.effective['a1:1:32'] == 13)
 end
 print('  PASS bee effective counts are measured once per cell per run and renewed after restart')
 

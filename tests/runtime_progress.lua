@@ -167,12 +167,6 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     ui:runtime(e, r)
     compareFull()
     assert(text():find('等蜂群', 1, true))
-    for _, n in pairs(e.observations[a.address]) do
-        n.fast = true
-    end
-    ui:runtime(e, r)
-    compareFull()
-    assert(text():find('快速加工', 1, true) and not text():find('76.0%', 1, true))
     for _, tab in ipairs({ 3, 1, 2 }) do
         ui.tab, ui.nodeOnly = tab, false
         ui:runtime(e, r)

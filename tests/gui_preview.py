@@ -68,7 +68,7 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
     canvas.save(out / f'startup-{width}.png')
     if width == 160:
         canvas.save(root / 'wiki' / 'startup.png')
-    for name, index in (('fast', 1), ('progress', 2), ('idle', 4)):
+    for name, index in (('progress', 2), ('idle', 4)):
         lua.execute(f'ui.arrayIndex={index}; ui:runtime(fixture.engine,fixture.refill)')
         if width == 160:
             lua.execute('''

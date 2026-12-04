@@ -15,11 +15,11 @@ local function drain(w)
     error('retained bees did not return on exit')
 end
 
-local function repeated(fast)
+local function repeated()
     local w = make(1, 160, { nodes = 16, stageTicks = 40 })
     w.deliveryBatch = 16
     w.lowTier, w.highTier = 1, 1
-    w.share({ { tier = 1, slot = 1, count = fast and 10000 or 32 } })
+    w.share({ { tier = 1, slot = 1, count = 32 } })
     local minimum = 0
     for address in pairs(w.nodes) do
         local setter = w.components[address].setMinParallel
@@ -36,8 +36,8 @@ local function repeated(fast)
     return w
 end
 
-for _, fast in ipairs({ false, true }) do
-    local w = repeated(fast)
+do
+    local w = repeated()
     assert(w.minimumWrites() == 0)
     w.finish(10000)
     assert(w.minimumWrites() == 16, 'minimum parallel was rewritten between orders')
@@ -47,11 +47,11 @@ for _, fast in ipairs({ false, true }) do
     assert(w.moves == 4, 'ten same-tier orders should load once and return once')
 end
 print(
-    '  PASS ten ordinary/fastTier orders reuse bees and set minimum parallel only on first intake'
+    '  PASS ten same-tier orders reuse bees and set minimum parallel only on first intake'
 )
 
 for _, phase in ipairs({ 'idle', 'admit', 'wait', 'run' }) do
-    local w = repeated(false)
+    local w = repeated()
     local found
     local prepare = w.e.grant
     if phase == 'wait' then

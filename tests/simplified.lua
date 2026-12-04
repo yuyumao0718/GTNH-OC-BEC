@@ -88,22 +88,22 @@ test('multiple colors and multiple sets preserve physical bee ownership', functi
     w.boot()
     w.finish(8000)
 end)
-test('fastTier remains available for one-time intake', function()
-    local w = make(2, 4)
-    local fast = false
-    for _ = 1, 2000 do
+test('a short recipe with a full bee set starts at its first tier and switches by progress', function()
+    local w = make(1, 1, { stageTicks = 10 })
+    w.share({ { tier = 1, slot = 1, count = 30720 }, { tier = 2, slot = 2, count = 30720 } })
+    w.boot()
+    local grades = {}
+    for _ = 1, 500 do
         w.tick()
-        for _, s in pairs(w.state.arrays) do
-            if s.batch and s.batch.fixed then
-                fast = true
-            end
+        local a = w.arrays.a1
+        if a.enabled and a.tier and grades[#grades] ~= a.tier then
+            grades[#grades + 1] = a.tier
         end
-        if w.produced == 4 then
+        if w.produced == 1 then
             break
         end
     end
-    assert(fast)
-    w.finish()
+    assert(U.equal(grades, { 1, 2 }) and w.produced == 1 and w.admitted == 1)
 end)
 test('restart at every durable write and bee transfer never duplicates intake', function()
     local function fresh()
@@ -130,7 +130,7 @@ test('restart at every durable write and bee transfer never duplicates intake', 
         print('    replayed ' .. mode .. ' checkpoints: ' .. finish)
     end
 end)
-test('pause and resume at each tick includes intake and fastTier completion', function()
+test('pause and resume at each tick includes intake, stage changes and completion', function()
     local base = make(2, 17)
     base.finish()
     local ticks = base.time
@@ -208,40 +208,37 @@ test('a small order uses one fitting array when idle arrays have different node 
     assert(w.state.arrays.a1.done == 0 and w.state.arrays.a2.done == 3)
 end)
 test('a large order takes the first idle array even when another is about to finish', function()
-    for _, fast in ipairs({ false, true }) do
-        local w = make(2, 0, { nodes = 16 })
-        local e = w.e
-        e.s.patterns.test = {
-            pattern = {},
-            steps = { { tier = 1, start = 0, finish = 100 } },
-        }
-        e.s.queue[1] = { key = 'test', count = 32000 }
-        local first, second = e.s.arrays.a1, e.s.arrays.a2
-        first.batch = { phase = 'return' }
-        local node = 'a2:n1'
-        local active = {
-            key = 'test',
-            phase = 'run',
-            workers = { { address = node, count = 1 } },
-            fixed = fast and 1 or nil,
-        }
-        second.batch, second.lease = active, { [1] = true }
-        e.observations.a2 = { { address = node, progress = 99 } }
-        w.components[node].hasWork = function()
-            error('dispatch must not poll a busy node')
-        end
-        w.components[node].getWorkProgress = w.components[node].hasWork
-        e:schedule()
-        assert(not e.s.admission and e.s.queue[1].count == 32000)
+    local w = make(2, 0, { nodes = 16 })
+    local e = w.e
+    e.s.patterns.test = {
+        pattern = {},
+        steps = { { tier = 1, start = 0, finish = 100 } },
+    }
+    e.s.queue[1] = { key = 'test', count = 32000 }
+    local first, second = e.s.arrays.a1, e.s.arrays.a2
+    first.batch = { phase = 'return' }
+    local node = 'a2:n1'
+    local active = {
+        key = 'test',
+        phase = 'run',
+        workers = { { address = node, count = 1 } },
+    }
+    second.batch, second.lease = active, { [1] = true }
+    e.observations.a2 = { { address = node, progress = 99 } }
+    w.components[node].hasWork = function()
+        error('dispatch must not poll a busy node')
+    end
+    w.components[node].getWorkProgress = w.components[node].hasWork
+    e:schedule()
+    assert(not e.s.admission and e.s.queue[1].count == 32000)
 
-        first.batch = nil
-        e:schedule()
-        assert(e.s.admission and #e.s.admission.members == 1 and e.s.admission.members[1] == 'a1')
-        assert(not e.s.queue[1] and second.batch == active)
-        assert(#first.batch.workers == 16 and first.batch.count == 32000)
-        for _, worker in ipairs(first.batch.workers) do
-            assert(worker.count == 2000)
-        end
+    first.batch = nil
+    e:schedule()
+    assert(e.s.admission and #e.s.admission.members == 1 and e.s.admission.members[1] == 'a1')
+    assert(not e.s.queue[1] and second.batch == active)
+    assert(#first.batch.workers == 16 and first.batch.count == 32000)
+    for _, worker in ipairs(first.batch.workers) do
+        assert(worker.count == 2000)
     end
 end)
 

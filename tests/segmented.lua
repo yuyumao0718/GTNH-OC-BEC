@@ -2,7 +2,7 @@ local make = assert(loadfile(ROOT .. 'tests/simplified.lua'))('fixture')
 local U = dofile(ROOT .. 'ma_util.lua')
 local benchmark = ... == 'benchmark'
 local rows = {}
-local function world(count, fast)
+local function world(count)
     local w = make(count, count * 800, { nodes = 16, stageTicks = 400 })
     w.cfg.fieldLimit = 1e12
     w.stock.entangled_neutronium = 1e11
@@ -13,7 +13,7 @@ local function world(count, fast)
                 tier = tier,
                 box = math.floor(#cells / 27) + 1,
                 slot = #cells % 27 + 1,
-                count = fast and 1e9 or 32,
+                count = 32,
             }
         end
     end
@@ -23,65 +23,62 @@ local function world(count, fast)
 end
 
 for _, count in ipairs({ 6, 10, 30 }) do
-    for _, fast in ipairs({ false, true }) do
-        local w = world(count, fast)
-        local calls = {}
-        for _, p in pairs(w.components) do
-            for name, fn in pairs(p) do
-                p[name] = function(...)
-                    calls[name] = (calls[name] or 0) + 1
-                    return fn(...)
-                end
+    local w = world(count)
+    local calls = {}
+    for _, p in pairs(w.components) do
+        for name, fn in pairs(p) do
+            p[name] = function(...)
+                calls[name] = (calls[name] or 0) + 1
+                return fn(...)
             end
         end
-        local maxResource, maxIntake, serviced = 0, 0, 0
-        local array = w.e.array
-        w.e.array = function(e, a)
-            if e.resourceScan then
-                serviced = serviced + 1
-            end
-            return array(e, a)
-        end
-        local complete = false
-        for _ = 1, 5000 do
-            calls = {}
-            w.tick()
-            assert(not next(w.e.errors))
-            local resource = calls.getConsumedCondensate or 0
-            local intake = (calls.setMinParallel or 0)
-                + (calls.setMaxParallel or 0)
-                + (calls.getParallelRecipesInProgress or 0)
-                + (calls.getRequiredCondensate or 0)
-                + (calls.getRecipeSteps or 0)
-            maxResource = math.max(maxResource, resource)
-            maxIntake = math.max(maxIntake, intake)
-            if not benchmark then
-                assert(
-                    resource <= 4 and (calls.setMaxParallel or 0) <= 16,
-                    'resource scans stay segmented; prepare at most one whole array per pass'
-                )
-            end
-            local done = 0
-            for _, s in pairs(w.state.arrays) do
-                done = done + s.done
-            end
-            if done == count * 800 then
-                complete = true
-                break
-            end
-        end
-        assert(complete and w.produced == count * 800 and w.admitted == w.produced)
-        if not benchmark and not fast then
-            assert(serviced > 0, 'active arrays must still be serviced during resource scans')
-        end
-        rows[#rows + 1] = {
-            arrays = count,
-            fast = fast,
-            maxResource = maxResource,
-            maxIntake = maxIntake,
-            serviceDuringScan = serviced,
-        }
     end
+    local maxResource, maxIntake, serviced = 0, 0, 0
+    local array = w.e.array
+    w.e.array = function(e, a)
+        if e.resourceScan then
+            serviced = serviced + 1
+        end
+        return array(e, a)
+    end
+    local complete = false
+    for _ = 1, 5000 do
+        calls = {}
+        w.tick()
+        assert(not next(w.e.errors))
+        local resource = calls.getConsumedCondensate or 0
+        local intake = (calls.setMinParallel or 0)
+            + (calls.setMaxParallel or 0)
+            + (calls.getParallelRecipesInProgress or 0)
+            + (calls.getRequiredCondensate or 0)
+            + (calls.getRecipeSteps or 0)
+        maxResource = math.max(maxResource, resource)
+        maxIntake = math.max(maxIntake, intake)
+        if not benchmark then
+            assert(
+                resource <= 4 and (calls.setMaxParallel or 0) <= 16,
+                'resource scans stay segmented; prepare at most one whole array per pass'
+            )
+        end
+        local done = 0
+        for _, s in pairs(w.state.arrays) do
+            done = done + s.done
+        end
+        if done == count * 800 then
+            complete = true
+            break
+        end
+    end
+    assert(complete and w.produced == count * 800 and w.admitted == w.produced)
+    if not benchmark then
+        assert(serviced > 0, 'active arrays must still be serviced during resource scans')
+    end
+    rows[#rows + 1] = {
+        arrays = count,
+        maxResource = maxResource,
+        maxIntake = maxIntake,
+        serviceDuringScan = serviced,
+    }
 end
 if benchmark then
     return rows
@@ -89,68 +86,40 @@ end
 print('  PASS six, ten and thirty arrays finish with bounded resource scans and whole-array intake')
 
 for _, count in ipairs({ 6, 10, 30 }) do
-    local w = world(count, true)
-    for _ = 1, 1000 do
+    local w = world(count)
+    for _ = 1, 2000 do
         w.tick()
         local allRunning = true
-        for _, s in pairs(w.state.arrays) do
-            allRunning = allRunning and s.batch and s.batch.fixed and s.batch.phase == 'run'
+        for id, s in pairs(w.state.arrays) do
+            allRunning = allRunning and s.batch and s.batch.phase == 'run' and w.arrays[id].tier == 2
         end
         if allRunning then
             break
         end
     end
-    local calls, progress = 0, 0
-    for address in pairs(w.nodes) do
-        local p = w.components[address]
-        local work, read = p.hasWork, p.getWorkProgress
-        p.hasWork = function()
-            calls = calls + 1
-            return work()
-        end
-        p.getWorkProgress = function()
-            progress = progress + 1
-            return read()
-        end
-    end
-    local function scan(expected)
-        calls = 0
-        for _, a in ipairs(w.cfg.arrays) do
-            local b = w.state.arrays[a.address].batch
-            assert(b.phase == 'run' and b.fixed and #b.workers == 16)
-            w.e:array(a)
-        end
-        assert(calls == expected and progress == 0)
-    end
-    scan(count)
-    -- Node 2 finishes out of order. Node 16 remains busy after nodes 1..15 finish.
     for _, a in ipairs(w.cfg.arrays) do
-        w.nodes[a.nodes[2].address].progress = 799
-    end
-    w.advance()
-    scan(count)
-    for _, a in ipairs(w.cfg.arrays) do
+        assert(w.state.arrays[a.address].batch.phase == 'run' and w.arrays[a.address].tier == 2)
         for i = 1, 15 do
             w.nodes[a.nodes[i].address].progress = 799
         end
     end
     w.advance()
-    scan(16 * count)
-    scan(count)
+    w.time = w.time + 6
     for _, a in ipairs(w.cfg.arrays) do
-        assert(w.state.arrays[a.address].batch.phase == 'run' and w.arrays[a.address].bees > 0)
-        assert(not w.e.observations[a.address][1] and w.e.observations[a.address][16].fast)
+        w.e:array(a)
+        local views = w.e.observations[a.address]
+        assert(not views[1] and views[16] and views[16].tier == 2)
     end
     w.e:pause()
     w.boot(w.saved)
     w.finish(5000)
     assert(w.admitted == count * 800 and w.produced == w.admitted)
     w.assertPool()
-    print('  PASS fastTier: ' .. count .. ' steady reads, staggered finishes and sparse restart')
+    print('  PASS ' .. count .. ' arrays resume the last active node without repeating intake')
 end
 
 do
-    local w = world(6, false)
+    local w = world(6)
     local saved
     for _ = 1, 1000 do
         w.tick()
@@ -174,7 +143,7 @@ print(
 )
 
 do
-    local w = world(6, false)
+    local w = world(6)
     for _ = 1, 1000 do
         w.tick()
         if w.state.admission then
@@ -199,7 +168,7 @@ end
 print('  PASS a delayed intake node does not block preparing later arrays')
 
 do
-    local w = world(10, false)
+    local w = world(10)
     for _, node in ipairs(w.cfg.arrays[1].nodes) do
         -- This array finishes before other arrays while a scan is still suspended.
         w.components[node.address].getConsumedCondensate = function()

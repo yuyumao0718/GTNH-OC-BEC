@@ -4,7 +4,7 @@ local I = dofile(ROOT .. 'ma_intake.lua')
 local N = dofile(ROOT .. 'ma_nanites.lua')
 local benchmark = ... == 'benchmark'
 
-local function prepared(count, fast, known)
+local function prepared(count, known)
     local w = make(count, count * 800, { nodes = 16, stageTicks = 400 })
     w.cfg.fieldLimit = 1e12
     w.stock.entangled_neutronium = 1e11
@@ -15,7 +15,7 @@ local function prepared(count, fast, known)
                 tier = tier,
                 box = math.floor(#cells / 27) + 1,
                 slot = #cells % 27 + 1,
-                count = fast and 1e9 or 32,
+                count = 32,
             }
         end
     end
@@ -54,81 +54,78 @@ end
 
 local rows = {}
 for _, count in ipairs({ 6, 10, 30 }) do
-    for _, fast in ipairs({ false, true }) do
-        for _, known in ipairs({ false, true }) do
-            local w = prepared(count, fast, known)
-            local calls, total, gap, maxGap = {}, 0, 0, 0
-            local sync = {
-                getParallelRecipesInProgress = true,
-                getRequiredCondensate = true,
-                getRecipeSteps = true,
-                setMinParallel = true,
-                setMaxParallel = true,
-            }
-            local function pulse()
-                maxGap = math.max(maxGap, gap)
-                gap = 0
-                return false
-            end
-            w.e.io.pulse = pulse
-            for _, node in pairs(w.nodes) do
-                assert(node.count == 0)
-            end
-            for _, p in pairs(w.components) do
-                for name, fn in pairs(p) do
-                    p[name] = function(...)
-                        calls[name] = (calls[name] or 0) + 1
-                        total = total + 1
-                        if sync[name] then
-                            gap = gap + 1
-                        end
-                        return fn(...)
+    for _, known in ipairs({ false, true }) do
+        local w = prepared(count, known)
+        local calls, total, gap, maxGap = {}, 0, 0, 0
+        local sync = {
+            getParallelRecipesInProgress = true,
+            getRequiredCondensate = true,
+            getRecipeSteps = true,
+            setMinParallel = true,
+            setMaxParallel = true,
+        }
+        local function pulse()
+            maxGap = math.max(maxGap, gap)
+            gap = 0
+            return false
+        end
+        w.e.io.pulse = pulse
+        for _, node in pairs(w.nodes) do
+            assert(node.count == 0)
+        end
+        for _, p in pairs(w.components) do
+            for name, fn in pairs(p) do
+                p[name] = function(...)
+                    calls[name] = (calls[name] or 0) + 1
+                    total = total + 1
+                    if sync[name] then
+                        gap = gap + 1
                     end
+                    return fn(...)
                 end
             end
-            local inSchedule, poolScans = false, 0
-            local schedule, beeCells = w.e.schedule, w.e.beeCells
-            w.e.schedule = function(e)
-                inSchedule = true
-                local result = schedule(e)
-                inSchedule = false
-                return result
+        end
+        local inSchedule, poolScans = false, 0
+        local schedule, beeCells = w.e.schedule, w.e.beeCells
+        w.e.schedule = function(e)
+            inSchedule = true
+            local result = schedule(e)
+            inSchedule = false
+            return result
+        end
+        w.e.beeCells = function(e, a)
+            if inSchedule then
+                poolScans = poolScans + 1
             end
-            w.e.beeCells = function(e, a)
-                if inSchedule then
-                    poolScans = poolScans + 1
-                end
-                return beeCells(e, a)
-            end
-            untilIntake(w)
-            pulse()
-            local required = calls.getRequiredCondensate or 0
-            local steps = calls.getRecipeSteps or 0
-            if not benchmark then
-                assert(required == (known and 0 or 1) and steps == required)
-                assert(poolScans == (known and 1 or 0))
-            end
-            assert((calls.getParallelRecipesInProgress or 0) == (known and 0 or 1))
-            for _, s in pairs(w.state.arrays) do
-                assert(s.batch.count == 800 and #s.batch.workers == 16)
-                assert(s.batch.reserve.entangled_neutronium == 800 * 144)
-            end
-            rows[#rows + 1] = {
-                arrays = count,
-                fast = fast,
-                known = known,
-                required = required,
-                steps = steps,
-                countChecks = calls.getParallelRecipesInProgress,
-                poolScans = poolScans,
-                totalCalls = total,
-                maxSyncGap = maxGap,
-                intakeTicks = w.time,
-            }
-            if not benchmark then
-                w.finish(5000)
-                assert(w.produced == count * 800 and w.admitted == w.produced)
-            end
+            return beeCells(e, a)
+        end
+        untilIntake(w)
+        pulse()
+        local required = calls.getRequiredCondensate or 0
+        local steps = calls.getRecipeSteps or 0
+        if not benchmark then
+            assert(required == (known and 0 or 1) and steps == required)
+            assert(poolScans == (known and 1 or 0))
+        end
+        assert((calls.getParallelRecipesInProgress or 0) == (known and 0 or 1))
+        for _, s in pairs(w.state.arrays) do
+            assert(s.batch.count == 800 and #s.batch.workers == 16)
+            assert(s.batch.reserve.entangled_neutronium == 800 * 144)
+        end
+        rows[#rows + 1] = {
+            arrays = count,
+            known = known,
+            required = required,
+            steps = steps,
+            countChecks = calls.getParallelRecipesInProgress,
+            poolScans = poolScans,
+            totalCalls = total,
+            maxSyncGap = maxGap,
+            intakeTicks = w.time,
+        }
+        if not benchmark then
+            w.finish(5000)
+            assert(w.produced == count * 800 and w.admitted == w.produced)
         end
     end
 end
@@ -136,7 +133,7 @@ if benchmark then
     return rows
 end
 print(
-    '  PASS 6/10/30 arrays reuse recipe data with unchanged counts, reservations and fast/ordinary results'
+    '  PASS 6/10/30 arrays reuse recipe data with unchanged counts, reservations and finished output'
 )
 
 do
@@ -162,7 +159,7 @@ print(
 )
 
 for _, phase in ipairs({ 'admit', 'run' }) do
-    local w = prepared(2, false, true)
+    local w = prepared(2, true)
     local target
     if phase == 'admit' then
         local address = w.cfg.arrays[1].nodes[2].address
@@ -216,7 +213,7 @@ end
 print('  PASS both interrupted intake and running-task recovery still compare node recipes')
 
 do
-    local w = prepared(1, false, true)
+    local w = prepared(1, true)
     local target = w.cfg.arrays[1].nodes[1].address
     local fn = w.components[target].getParallelRecipesInProgress
     w.components[target].getParallelRecipesInProgress = function()
@@ -228,7 +225,7 @@ do
     assert(not next(w.e.errors), 'known recipe no longer probes per-node intake counts')
     w.finish(5000)
 end
-print('  PASS known recipes retain representative intake count checks')
+print('  PASS known recipes complete without probing per-node intake counts')
 
 do
     local singular = assert(loadfile(ROOT .. 'tests/singularities.lua'))('fixture')

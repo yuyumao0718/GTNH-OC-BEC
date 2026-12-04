@@ -166,7 +166,6 @@ local function running()
         w.tick()
         local s = w.state.arrays.a1
         if s.batch and s.batch.phase == 'run' and not s.bee and w.arrays.a1.enabled then
-            assert(not s.batch.fixed)
             return w, w.cfg.arrays[1], s
         end
     end
@@ -216,7 +215,7 @@ for _, count in ipairs({ 6, 10, 30 }) do
     end
     for _, a in ipairs(w.e.arrays) do
         local b = w.state.arrays[a.address].batch
-        assert(b and b.phase == 'run' and not b.fixed and #b.workers == 16)
+        assert(b and b.phase == 'run' and #b.workers == 16)
         for i = 2, 16 do
             w.nodes[b.workers[i].address].active = false
         end

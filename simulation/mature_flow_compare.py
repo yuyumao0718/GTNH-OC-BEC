@@ -21,7 +21,8 @@ for name, _, code in re.findall(r'put\("([^"/\\]+)",\[(=*)\[(.*?)\]\2\]\)', sour
     for token, value in {'F': 'function', 'L': 'local ', 'R': 'return ', 'S': 'self.'}.items():
         code = code.replace('~' + token, value)
     (reference / name).write_text(code, encoding='utf-8')
-baseline = subprocess.check_output(['git', 'show', args.baseline + ':ma_core.lua'], cwd=root).decode('utf-8')
+baseline = {p.name: subprocess.check_output(['git', 'show', f'{args.baseline}:{p.name}'], cwd=root).decode('utf-8')
+            for p in root.glob('*.lua')}
 
 instrument = r'''
 function(w, overlap)
@@ -93,12 +94,13 @@ for version in ('lua52', 'lua53'):
         vm = module.LuaRuntime(unpack_returned_tuples=True)
         vm.globals().ROOT = root.as_posix() + '/'
         if kind == 'before':
-            vm.globals().baseline_core = baseline
+            vm.globals().baseline_files = vm.table_from(baseline)
             vm.execute("""
                 local original = dofile
                 dofile = function(path)
-                    if path == ROOT .. 'ma_core.lua' then
-                        return assert(load(baseline_core, '@baseline/ma_core.lua'))()
+                    local name = path:sub(#ROOT + 1)
+                    if baseline_files[name] then
+                        return assert(load(baseline_files[name], '@baseline/' .. name))()
                     end
                     return original(path)
                 end

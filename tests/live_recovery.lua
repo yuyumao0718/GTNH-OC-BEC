@@ -168,7 +168,7 @@ do
     local read = n.getWorkProgress
     n.getWorkProgress = function()
         local b = w.state.arrays.a1.batch
-        if b and b.phase == 'run' and not b.fixed and not w.state.arrays.a1.bee then
+        if b and b.phase == 'run' and not w.state.arrays.a1.bee then
             times[#times + 1] = w.e.io.time()
         end
         return read()
@@ -216,12 +216,11 @@ do
         error('failed to change tier')
     end
     change(1, 1)
-    assert(w.state.arrays.a1.counts[1] == 13)
+    assert(w.e.provided.a1 == 1 and n.getAvailableNanites() == 13)
     change(1, nil)
-    local a = w.cfg.arrays[2]
-    assert(w.e:beeCount(a, w.e:beeCells(a)[1]) == 32)
+    assert(w.e.charge.ender["1:1"] == 32)
     change(2, 1)
-    assert(w.state.arrays.a2.counts[1] == 32)
+    assert(w.components['a2:n1'].getAvailableNanites() == 32)
 end
 print(
     '  PASS exchanging a cell preserves its physical size when arrays report different effective counts'
@@ -240,7 +239,7 @@ do
         end
     end
     local b = w.state.arrays.a1.batch
-    assert(b.targetTier and not b.fixed)
+    assert(b.targetTier)
     local n = w.components['a1:n1']
     local read = n.getWorkProgress
     local samples, attempts = {}, 0

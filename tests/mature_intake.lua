@@ -120,6 +120,6 @@ do
         return original(side, slot)
     end
     w.finish(10000)
-    assert(not next(reads), 'known pool contents should not be reread at fastTier startup')
+    assert(not next(reads), 'known pool contents should not be reread when starting a batch')
 end
-print('  PASS fastTier uses the initial pool scan and actual loaded counts')
+print('  PASS starting a batch uses the initial pool inventory')

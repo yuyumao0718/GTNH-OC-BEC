@@ -46,15 +46,4 @@ function L.requested(steps, progress)
     end
 end
 
-function L.fastTier(steps, cells, counts, parallel)
-    local low, high = 10, 1
-    for _, s in ipairs(steps) do
-        low = math.min(low, s.tier)
-        high = math.max(high, s.tier)
-    end
-    local tier = L.tier(high, cells)
-    if steps[#steps].finish * 2 ^ (tier - low) * (parallel or 1) <= (counts[tier] or 0) then
-        return tier
-    end
-end
 return L

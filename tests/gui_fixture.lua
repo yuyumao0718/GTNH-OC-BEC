@@ -109,7 +109,6 @@ for i, a in ipairs(e.arrays) do
                 tier = i == 1 and 2 or j % 3 + 1,
                 progress = 80000 - j * 4000,
                 length = 100000,
-                fast = i == 1,
             }
         end
     end

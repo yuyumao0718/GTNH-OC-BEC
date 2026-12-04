@@ -520,7 +520,7 @@ function E:scanBees()
     local pending, holes, occupied = {}, {}, {}
     for i, a in ipairs(self.arrays) do
         self:startup('读取阵列蜂群', a, i - 1, #self.arrays)
-        local s = { done = 0, counts = {} }
+        local s = { done = 0 }
         self.s.arrays[a.address] = s
         if not self.charge[a.beePool] then
             local charge, missing = {}, {}
@@ -544,12 +544,12 @@ function E:scanBees()
                 end
             end
         end
-        local tier, count
+        local tier
         -- Charged cells at home mean no array is using this pool. Search only
         -- when a set is loaded or in transit, and never for a just-drained array.
         if occupied[a.beePool] and not (self.idleArrays and self.idleArrays[a.address]) then
             for _ = 1, #a.nodes do
-                tier, count = self:readBees(a)
+                tier = self:readBees(a)
                 if tier then
                     break
                 end
@@ -558,7 +558,7 @@ function E:scanBees()
         self.beeProbes[a.address] = nil
         self.provided[a.address] = tier
         if tier then
-            s.lease, s.counts[tier], s.reuse = { [tier] = true }, count, true
+            s.lease, s.reuse = { [tier] = true }, true
         end
         for _, port in ipairs({ a.loadPort, a.unloadPort }) do
             local input = self.log:stack(port, 1)
@@ -634,28 +634,6 @@ function E:resolvePorts()
     end
     self.ports = nil
     return true
-end
-
-function E:beeCount(a, c)
-    local high = 0
-    for _, slot in ipairs(self.pools[a.beePool].cells) do
-        if slot.tier == c.tier then
-            high = math.max(high, self.charge[a.beePool][cellKey(slot)] or 0)
-        end
-    end
-    for _, other in ipairs(self.arrays) do
-        if other.beePool == a.beePool then
-            local s = self.s.arrays[other.address]
-            high = math.max(high, s.counts[c.tier] or 0)
-            if s.lease and s.lease[c.tier] then
-                high = math.max(high, s.rawCount or 0)
-            end
-            if s.bee and s.bee.tier == c.tier then
-                high = math.max(high, s.bee.amount or 0)
-            end
-        end
-    end
-    return high
 end
 
 function E:borrow(a, s, tier)
@@ -1007,7 +985,6 @@ function E:bees(a, s, want)
         self.effective[cacheKey] = count
         s.rawCount = b.amount
         self.charge[a.beePool][cellKey(c)] = 0
-        s.counts[current] = count
     else
         local n = self.io.proxy(a.nodes[self.beeNodes[a.address] or 1].address)
         if n.getAvailableNanites() ~= 0 then
@@ -1016,7 +993,7 @@ function E:bees(a, s, want)
         self.charge[a.beePool][cellKey(c)] = s.rawCount
             or self.log:stack(box, c.slot).storedItemCount
         s.rawCount = nil
-        s.lease, s.counts, s.reuse = nil, {}, nil
+        s.lease, s.reuse = nil, nil
     end
     self.provided[a.address] = current
     s.bee = nil
@@ -1036,8 +1013,8 @@ local singularUnit = {
     entangled_infinity = 147456000,
 }
 function E:recover(a, s)
-    local workers, total, running, unit, steps, parallel =
-        {}, 0, self.wasEnabled[a.address], nil, nil, 0
+    local workers, total, running = {}, 0, self.wasEnabled[a.address]
+    local unit, steps
     for i, conf in ipairs(a.nodes) do
         self:startup('接管节点任务', a, i - 1, #a.nodes)
         local n = self.io.proxy(conf.address)
@@ -1054,7 +1031,6 @@ function E:recover(a, s)
             )
             unit, steps = required, recipe
             total = total + count
-            parallel = math.max(parallel, count)
             workers[#workers + 1] = { address = conf.address, count = count }
             running = running
                 or n.getWorkProgress() > 0
@@ -1119,32 +1095,8 @@ function E:recover(a, s)
     end
     if running then
         b.phase, b.started, b.granted = 'run', true, true
-        b.fixed = self.N.fastTier(steps, self:beeCells(a), s.counts, parallel)
         s.reuse = nil
     end
-end
-
--- A fixed tier stays installed until every worker is confirmed idle.
-function E:fastComplete(a, b)
-    local views = self.observations[a.address]
-    if not b.fastIndex then
-        views = {}
-        for i, w in ipairs(b.workers) do
-            views[i] = { address = w.address, parallel = w.count, tier = b.fixed, fast = true }
-        end
-        self.observations[a.address] = views
-        b.fastIndex = 1
-    end
-    while b.fastIndex <= #b.workers do
-        local w = b.workers[b.fastIndex]
-        if self.io.proxy(w.address).hasWork() then
-            return false
-        end
-        self:worker(w).done = true
-        views[b.fastIndex] = nil
-        b.fastIndex = b.fastIndex + 1
-    end
-    return true
 end
 
 function E:array(a)
@@ -1233,26 +1185,7 @@ function E:array(a)
         end
         self:filters(a, meta.unit)
         s.reuse = nil
-        local cells = self:beeCells(a)
-        if not b.fastChecked then
-            local highest = 1
-            for _, step in ipairs(meta.steps) do
-                highest = math.max(highest, step.tier)
-            end
-            local grade = self.N.tier(highest, cells)
-            local ceiling = { [grade] = self:beeCount(a, cells[grade]) }
-            local parallel = 1
-            for _, w in ipairs(b.workers) do
-                parallel = math.max(parallel, w.count)
-            end
-            local candidate = self.N.fastTier(meta.steps, cells, ceiling, parallel)
-            if candidate and not self:bees(a, s, candidate) then
-                return
-            end
-            b.fixed = candidate and self.N.fastTier(meta.steps, cells, s.counts, parallel) or nil
-            b.fastChecked = true
-        end
-        local tier = b.fixed or self.N.tier(meta.steps[1].tier, cells)
+        local tier = self.N.tier(meta.steps[1].tier, self:beeCells(a))
         if self:bees(a, s, tier) then
             b.phase = 'run'
             b.started = true
@@ -1266,12 +1199,9 @@ function E:array(a)
                 return
             end
         end
-        local now = not b.fixed and self.io.time()
+        local now = self.io.time()
         local complete
-        if b.fixed then
-            b.targetTier = b.fixed
-            complete = self:fastComplete(a, b)
-        elseif not b.nextScan or now >= b.nextScan then
+        if not b.nextScan or now >= b.nextScan then
             b.nextScan = now + 0.25
             local workers = {}
             local views = {}

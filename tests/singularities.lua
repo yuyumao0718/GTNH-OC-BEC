@@ -105,7 +105,6 @@ local function world(stream, options)
                     count = b.count,
                     types = types,
                     workers = U.copy(b.workers),
-                    fixed = b.fixed,
                 }
             end
             if b then
@@ -183,7 +182,7 @@ test('fifteen distinct recipes leave the sixteenth node available until timeout'
     local w = world(all())
     w.finish()
     assert(#w.starts == 1 and #U.keys(w.starts[1].types) == 15 and #w.starts[1].workers == 15)
-    assert(w.starts[1].time >= 300 and w.starts[1].fixed)
+    assert(w.starts[1].time >= 300)
     assert(w.state.arrays.a2.done == 0 and not w.state.arrays.a1.batch)
     for i = 1, 15 do
         assert(w.taken[i] == 1)
@@ -431,7 +430,6 @@ test('collected recipes use scarce shared bees and resume every physical bee tra
         w.boot(U.copy(w.saved))
         w.finish()
     end
-    assert(not base.starts[1].fixed)
 end)
 test('global threshold is edited from any array and the small-only option is absent', function()
     local ex = dofile(ROOT .. 'examples/two-arrays.lua')

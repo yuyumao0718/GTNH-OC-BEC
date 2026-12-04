@@ -24,21 +24,13 @@ for _, progress in ipairs({ 0, 1199, 1200, 1530, 2399, 2400, 3599, 3600, 4627, 4
     end
     assert(N.tier(workers[1].tier, cells) == mature.tier(workers[1].tier, cells))
 end
-for _, parallel in ipairs({ 1, 2, 16, 3840 }) do
-    for _, count in ipairs({ 0, 30720, 48000, 1e9 }) do
-        assert(
-            N.fastTier(steps, cells, { [4] = count }, parallel)
-                == mature.fastTier(steps, cells, { [4] = count }, parallel)
-        )
-    end
-end
 do
     local workers = { { progress = 1000, tier = 4 }, { progress = 1530, tier = 1 } }
     for _, previous in ipairs({ 0, 1530, 4000 }) do
         assert(N.choose(workers, previous, 6000) == mature.choose(workers, previous, 6000))
     end
 end
-print('  PASS mature stage boundaries, reference selection and fastTier decisions agree')
+print('  PASS mature stage boundaries, reference selection and tier choices agree')
 
 do
     local I = dofile(ROOT .. 'ma_intake.lua')
@@ -370,7 +362,7 @@ do
         end
     end
     local s, a = w.state.arrays.a1, w.cfg.arrays[1]
-    assert(s.batch.phase == 'run' and not s.batch.fixed and w.arrays.a1.tier == 4)
+    assert(s.batch.phase == 'run' and w.arrays.a1.tier == 4)
     for _, n in pairs(w.nodes) do
         n.progress = 1530
     end
