@@ -218,7 +218,7 @@ do
     change(1, 1)
     assert(w.e.provided.a1 == 1 and n.getAvailableNanites() == 13)
     change(1, nil)
-    assert(w.e.charge.ender["1:1"] == 32)
+    assert(w.e.charge.ender['1:1'] == 32)
     change(2, 1)
     assert(w.components['a2:n1'].getAvailableNanites() == 32)
 end
@@ -227,41 +227,40 @@ print(
 )
 
 do
-    local w = make(1, 1600, { nodes = 16, stageTicks = 400 })
-    w.cfg.fieldLimit = 1e9
-    w.stock.entangled_neutronium = 1e8
-    local a = w.cfg.arrays[1]
+    local w = make(2, 32, { nodes = 16, stageTicks = 100 })
+    w.share({ { tier = 1, slot = 1 }, { tier = 1, slot = 2 }, { tier = 2, slot = 3 } })
+    w.boot()
+    local s = w.state.arrays.a2
     for _ = 1, 500 do
         w.tick()
-        local b = w.state.arrays.a1.batch
-        if b and b.phase == 'run' and b.targetTier then
+        if s.request then
             break
         end
     end
-    local b = w.state.arrays.a1.batch
-    assert(b.targetTier)
-    local n = w.components['a1:n1']
-    local read = n.getWorkProgress
-    local samples, attempts = {}, 0
+    assert(s.request.tier == 2 and not s.bee and not w.arrays.a2.tier)
+    local n = w.components['a2:n1']
+    local read, borrow = n.getWorkProgress, w.e.borrow
+    local samples, attempts = 0, 0
     n.getWorkProgress = function()
-        samples[#samples + 1] = w.e.io.time()
+        samples = samples + 1
         return read()
     end
-    w.e.bees = function(_, _, state, tier)
-        assert(tier == b.targetTier)
-        state.request = { tier = tier, id = 1 }
-        attempts = attempts + 1
-        return false
+    w.e.borrow = function(e, a, state, tier)
+        if state == s then
+            attempts = attempts + 1
+        end
+        return borrow(e, a, state, tier)
     end
     for _ = 1, 30 do
         w.tick()
     end
-    assert(#samples >= 4 and attempts >= 3 * #samples)
-    for i = 2, #samples do
-        assert(samples[i] - samples[i - 1] >= 0.25 - 1e-7)
-    end
+    assert(samples == 0 and attempts == 30)
+    w.e:pause()
+    w.boot(U.copy(w.saved))
+    w.finish()
+    assert(samples > 0 and w.producedBy.a2 == 16)
 end
-print('  PASS a bee waiter retries between scans without rereading node progress')
+print('  PASS a bee waiter retries without polling progress and resumes after a restart')
 
 do
     local w = make(30, 0, { nodes = 1 })

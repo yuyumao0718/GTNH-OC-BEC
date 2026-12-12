@@ -49,6 +49,109 @@ print(
     '  PASS fresh intake uses shared AE completion and uninterrupted array enables at 1/6/10/30 arrays'
 )
 
+for _, arrays in ipairs({ 6, 10, 30 }) do
+    local total = arrays * 16 * 10
+    local w = make(arrays, total, { nodes = 16 })
+    w.cfg.fieldLimit, w.stock.entangled_neutronium = 1e9, 1e8
+    w.cfg.intakeTimeout = 1
+    local missing = 'a' .. arrays .. ':n16'
+    local reads, polls, opened = 0, 0
+    for address in pairs(w.nodes) do
+        local p = w.components[address]
+        local count = p.getParallelRecipesInProgress
+        p.getParallelRecipesInProgress = function()
+            reads = reads + 1
+            return count()
+        end
+    end
+    w.components[missing].setWorkAllowed = function(enabled)
+        if enabled then
+            opened = w.time
+        end
+    end
+    local snapshot = w.components.receiver.getItemsInNetwork
+    w.components.receiver.getItemsInNetwork = function()
+        polls = polls + 1
+        return snapshot()
+    end
+    for _ = 1, 200 do
+        local before = reads
+        w.tick()
+        assert(reads - before <= 16)
+        if not opened or w.time < opened + 20 then
+            assert(reads == 0, 'do not count array setup time or inspect early')
+        end
+        if w.state.admission and w.state.admission.nextRead then
+            break
+        end
+    end
+    local admission = assert(w.state.admission)
+    assert(admission.problem == 'a' .. arrays and reads == arrays * 16)
+    local b = w.state.arrays[admission.problem].batch
+    assert(b.intakeCheck.first == 16 and b.intakeCheck[16] == '未取料')
+    assert(w.admitted == total - 10 and w.produced == 0 and w.closed)
+    polls = 0
+    w.e:requestStop()
+    for _ = 1, 60 do
+        w.tick()
+        assert(not w.e:drain() and w.closed)
+    end
+    assert(polls <= 3 and reads == arrays * 16, 'only recheck AE after one diagnostic pass')
+    w.nodes[missing].allowed = true
+    w.finish(5000)
+    assert(not b.intakeCheck and not w.state.admission and w.admitted == total)
+    assert(w.e:drain() and not next(w.e.errors))
+end
+print('  PASS 6/10/30 arrays locate one stalled node once, retain the gate and finish after repair')
+
+do
+    local w = make(1, 16, { nodes = 16 })
+    w.cfg.intakeTimeout = 0
+    w.components['a1:n1'].setWorkAllowed = function() end
+    w.components['a1:n2'].getParallelRecipesInProgress = function()
+        error('must not inspect')
+    end
+    for _ = 1, 400 do
+        w.tick()
+    end
+    assert(w.closed and w.admitted == 15 and not w.state.admission.checkIndex)
+    w.e:pause()
+    w.components['a1:n1'].setWorkAllowed = function(v)
+        w.nodes['a1:n1'].allowed = v
+    end
+    w.components['a1:n2'].getParallelRecipesInProgress = function()
+        return w.nodes['a1:n2'].count
+    end
+    w.boot(w.saved)
+    w.finish()
+end
+print('  PASS zero disables timeout diagnosis without bypassing AE or interrupt recovery')
+
+do
+    local world = assert(loadfile(ROOT .. 'tests/singularities.lua'))('fixture')
+    local w = world({ { kind = 1 }, { kind = 2, count = 18 } }, { timeout = 3 })
+    w.cfg.intakeTimeout = 1
+    w.components['a1:n2'].setWorkAllowed = function() end
+    w.untilTrue(function()
+        return w.taken[1] and not w.state.admission
+    end)
+    local prior = w.components['a1:n1']
+    local count, reads = prior.getParallelRecipesInProgress, 0
+    prior.getParallelRecipesInProgress = function()
+        reads = reads + 1
+        return count()
+    end
+    w.untilTrue(function()
+        return w.state.admission and w.state.admission.nextRead
+    end)
+    local b = w.state.arrays.a1.batch
+    assert(reads == 0 and b.intakeCheck.first == 2 and w.state.queue[1].count == 3)
+    w.nodes['a1:n2'].allowed = true
+    w.finish()
+    assert(not b.intakeCheck and w.admitted == 19)
+end
+print('  PASS split singularity diagnosis ignores accepted workers and honors the queued remainder')
+
 do
     local w = make(1, 1600, { nodes = 16, stageTicks = 400 })
     w.cfg.fieldLimit = 1e9

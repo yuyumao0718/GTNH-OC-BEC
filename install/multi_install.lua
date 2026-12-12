@@ -318,6 +318,7 @@ C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
     num('singularityWait', '算力奇点等待阈值（秒）', 300, 1),
+    num('intakeTimeout', '取料超时定位（秒，0 关闭）', 10),
     list('inventories', '元件容器连接', {
         idField(),
         dev('transposer', '连接容器的转运器', 'transposer'),
@@ -910,9 +911,17 @@ function E:stockRead(refresh)
     return self.stock
 end
 
+-- OC can return nil and a reason instead of throwing. A setter with no
+-- return values (including GT's setWorkAllowed) succeeds.
+local function checkWrite(result, reason)
+    if result == nil and reason then
+        error(reason, 0)
+    end
+end
+
 function E:subscribe(enabled)
     if self.subscribed ~= enabled then
-        self.io.proxy(self.cfg.channels[1].buffer).setItemEventSubscription(enabled)
+        checkWrite(self.io.proxy(self.cfg.channels[1].buffer).setItemEventSubscription(enabled))
         self.subscribed = enabled
         if enabled then
             self.inputDirty = true
@@ -942,7 +951,7 @@ end
 function E:gate(c, closed)
     local locked = self.stopping or closed
     if self.gateOutput ~= locked then
-        self.io.proxy(c.redstone).setOutput(c.gateSide, locked and 15 or 0)
+        checkWrite(self.io.proxy(c.redstone).setOutput(c.gateSide, locked and 15 or 0))
         self.gateOutput = locked
     end
 end
@@ -966,7 +975,7 @@ function E:hold(a, enabled)
         enabled = p.isWorkAllowed()
     end
     if enabled then
-        p.setWorkAllowed(false)
+        checkWrite(p.setWorkAllowed(false))
     end
     self.held[a.address] = not p.hasWork()
     return self.held[a.address]
@@ -976,20 +985,40 @@ function E:pause(starting)
     self.gateOutput = nil
     self.held = {}
     self.resourceScan = nil
-    pcall(self.subscribe, self, false)
-    pcall(self.gate, self, self.cfg.channels[1], true)
+    -- Try every stop even on failure, but never start with an uncontrolled consumer.
+    local failure
+    local function attempt(label, fn, ...)
+        local ok, err = pcall(fn, ...)
+        if not ok and starting and not failure then
+            failure = label .. '失败：' .. tostring(err)
+        end
+    end
+    attempt('取消原料子网订阅', self.subscribe, self, false)
+    attempt('锁定下单接口', self.gate, self, self.cfg.channels[1], true)
     for i, a in ipairs(self.arrays) do
         self:startup('暂停节点取料', a, i - 1, #self.arrays)
         if starting and self.idleArrays[a.address] then
             self.held[a.address] = true
         else
-            pcall(self.hold, self, a, starting and self.wasEnabled[a.address])
-            for _, n in ipairs(a.nodes) do
-                pcall(function()
-                    self.io.proxy(n.address).setWorkAllowed(false)
-                end)
+            attempt(
+                '暂停阵列 ' .. a.address,
+                self.hold,
+                self,
+                a,
+                starting and self.wasEnabled[a.address]
+            )
+            for j, n in ipairs(a.nodes) do
+                attempt(
+                    ('暂停阵列 %d 节点 #%d（%s）取料'):format(i, j, n.address),
+                    function()
+                        checkWrite(self.io.proxy(n.address).setWorkAllowed(false))
+                    end
+                )
             end
         end
+    end
+    if failure then
+        error(failure, 0)
     end
     if not self.saveFailed then
         self.save()
@@ -1148,34 +1177,34 @@ function E:remaining(s, visit)
     return result
 end
 
-function E:resources(force)
-    self.waiting = {}
+function E:waitingDemand()
+    local waiting = {}
     for _, a in ipairs(self.arrays) do
-        local s = self.s.arrays[a.address]
-        local b = s.batch
-        if b then
-            if
-                b.phase ~= 'collect'
-                and not b.granted
-                and b.reserve
-                and self.U.total(b.reserve) <= self.cfg.fieldLimit
-            then
-                self.U.add(self.waiting, b.reserve)
-            end
+        local b = self.s.arrays[a.address].batch
+        if
+            b
+            and b.phase == 'wait'
+            and not b.granted
+            and self.U.total(b.reserve) <= self.cfg.fieldLimit
+        then
+            self.U.add(waiting, b.reserve)
         end
     end
+    return waiting
+end
+
+function E:resources(force)
     -- A complete ledger already covering every waiting batch needs no startup rescan.
-    if
-        not self.resourceScan
-        and not force
-        and (
-            self.io.time() < (self.resourcesAt or -math.huge)
-            or self.resourcesFresh
-                and next(self.waiting)
-                and self.U.fits(self.free, self.waiting)
-        )
-    then
-        return true
+    if not self.resourceScan and not force then
+        if self.io.time() < (self.resourcesAt or -math.huge) then
+            return true
+        end
+        if self.resourcesFresh then
+            local waiting = self:waitingDemand()
+            if next(waiting) and self.U.fits(self.free, waiting) then
+                return true
+            end
+        end
     end
     if not self.resourceScan then
         self.resourcesFresh = false
@@ -1311,16 +1340,28 @@ function E:readBees(a, want, cached, tierOnly)
     end
 end
 
+local function scanInstalled(self, a, s)
+    for _ = 1, #a.nodes do
+        local tier = self:readBees(a)
+        if tier then
+            self.provided[a.address] = tier
+            s.lease, s.reuse = { [tier] = true }, true
+            return tier
+        end
+    end
+    self.beeProbes[a.address] = nil
+end
+
 -- A slot is reserved only while its cell is physically in an ME-IO port.
 function E:scanBees()
-    local pending, holes, occupied = {}, {}, {}
+    local pending, holes, empty = {}, {}, {}
     for i, a in ipairs(self.arrays) do
         self:startup('读取阵列蜂群', a, i - 1, #self.arrays)
         local s = { done = 0 }
         self.s.arrays[a.address] = s
         if not self.charge[a.beePool] then
-            local charge, missing = {}, {}
-            self.charge[a.beePool], holes[a.beePool] = charge, missing
+            local charge, missing, sets = {}, {}, {}
+            self.charge[a.beePool], holes[a.beePool], empty[a.beePool] = charge, missing, sets
             local cells = self.pools[a.beePool].cells
             for index, c in ipairs(cells) do
                 self:startup(
@@ -1330,11 +1371,11 @@ function E:scanBees()
                     #cells
                 )
                 local stack = self.log:stack(self:beeAccess(a, c).inventory, c.slot)
-                if not stack or stack.storedItemCount == 0 then
-                    occupied[a.beePool] = true
-                end
                 if stack then
                     charge[cellKey(c)] = stack.storedItemCount
+                    if stack.storedItemCount == 0 then
+                        sets[c.tier] = (sets[c.tier] or 0) + 1
+                    end
                 else
                     missing[#missing + 1] = c
                 end
@@ -1343,18 +1384,11 @@ function E:scanBees()
         local tier
         -- Charged cells at home mean no array is using this pool. Search only
         -- when a set is loaded or in transit, and never for a just-drained array.
-        if occupied[a.beePool] and not (self.idleArrays and self.idleArrays[a.address]) then
-            for _ = 1, #a.nodes do
-                tier = self:readBees(a)
-                if tier then
-                    break
-                end
-            end
-        end
-        self.beeProbes[a.address] = nil
-        self.provided[a.address] = tier
-        if tier then
-            s.lease, s.reuse = { [tier] = true }, true
+        if
+            (next(empty[a.beePool]) or #holes[a.beePool] > 0)
+            and not (self.idleArrays and self.idleArrays[a.address])
+        then
+            tier = scanInstalled(self, a, s)
         end
         for _, port in ipairs({ a.loadPort, a.unloadPort }) do
             local input = self.log:stack(port, 1)
@@ -1379,12 +1413,15 @@ function E:scanBees()
     table.sort(pending, function(a, b)
         return priority(a) < priority(b)
     end)
-    self.ports = { pending = pending, holes = holes, index = 1 }
+    self.ports = { pending = pending, holes = holes, empty = empty, index = 1 }
     return self:resolvePorts()
 end
 
 function E:resolvePorts()
     local ports = self.ports
+    if ports.retryAt and self.io.time() < ports.retryAt then
+        return false
+    end
     for i = ports.index, #ports.pending do
         local task = ports.pending[i]
         self:startup('辨认在途蜂群', task.a, i - 1, #ports.pending)
@@ -1427,6 +1464,39 @@ function E:resolvePorts()
             #missing == 0,
             '蜂群池有缺少元件的槽位，请按登记等级归位后重新运行'
         )
+    end
+    -- Each empty cell at home corresponds to one installed set. In-flight
+    -- cells have no home slot to account for until their port finishes.
+    for _, a in ipairs(self.arrays) do
+        local s, sets = self.s.arrays[a.address], ports.empty[a.beePool]
+        if not s.bee and next(sets) then
+            local tier
+            if not ports.retryAt then
+                tier = self.provided[a.address]
+            elseif not self.provided[a.address] and not self.idleArrays[a.address] then
+                tier = scanInstalled(self, a, s)
+            end
+            if sets[tier] then
+                sets[tier] = sets[tier] > 1 and sets[tier] - 1 or nil
+            end
+        end
+    end
+    for pool, sets in pairs(ports.empty) do
+        local tier = next(sets)
+        if tier then
+            local detail = pool .. ' · T' .. tier .. ' 蜂群'
+            if not ports.retryAt and self.idleArrays then
+                self:startup('等待传送节点连接', detail)
+                ports.index, ports.retryAt = #ports.pending + 1, self.io.time() + 1
+                return false
+            end
+            error(
+                '无法确认蜂群位置（'
+                    .. detail
+                    .. '），请检查传送节点连接和空元件后重新运行',
+                0
+            )
+        end
     end
     self.ports = nil
     return true
@@ -1591,9 +1661,41 @@ function E:schedule()
     self.s.queue = {}
 end
 
+-- Only a timed-out intake needs a node snapshot. Check one array per tick,
+-- leaving the gate and the original allocation untouched.
+function E:diagnoseIntake(admission)
+    local index = admission.checkIndex or 1
+    local id = admission.members[index]
+    if id then
+        local b = self.s.arrays[id].batch
+        local workers = self.U.index(b.workers, 'address')
+        local check = {}
+        for i, n in ipairs(self.byAddress[id].nodes) do
+            local w = workers[n.address]
+            if w and not w.accepted then
+                local ok, count = pcall(function()
+                    return self.io.proxy(n.address).getParallelRecipesInProgress()
+                end)
+                if not ok or count ~= w.count then
+                    check[i] = (not ok or not count) and '无法读取节点'
+                        or count == 0 and '未取料'
+                        or '实际取料 ' .. count .. ' 份'
+                    check.first = check.first or i
+                    admission.problem = admission.problem or id
+                end
+            end
+        end
+        b.intakeCheck = check
+        admission.checkIndex = index + 1
+    end
+    if admission.checkIndex > #admission.members then
+        admission.nextRead = self.now + 1
+    end
+end
+
 function E:admissionTick()
     local admission = self.s.admission
-    if not admission then
+    if not admission or admission.nextRead and self.now < admission.nextRead then
         return
     end
     for _, id in ipairs(admission.members) do
@@ -1615,6 +1717,12 @@ function E:admissionTick()
             and self.U.scale(self.s.patterns[queued.key].pattern.inputs, queued.count)
         or {}
     if not self.U.equal(self:items(self.cfg.channels[1].buffer), remaining) then
+        if self.cfg.intakeTimeout > 0 then
+            admission.checkAt = admission.checkAt or self.io.time() + self.cfg.intakeTimeout
+            if self.now >= admission.checkAt then
+                self:diagnoseIntake(admission)
+            end
+        end
         return
     end
     -- The gate is locked and all consumers have fixed caps; AE confirms the whole allocation.
@@ -1629,6 +1737,7 @@ function E:admissionTick()
     local ready = false
     for _, id in ipairs(admission.members) do
         local b = self.s.arrays[id].batch
+        b.intakeCheck = nil
         for _, w in ipairs(b.workers) do
             self:recipe(b, w)
             w.accepted = true
@@ -1995,9 +2104,12 @@ function E:array(a)
                 return
             end
         end
-        local now = self.io.time()
+        -- Queued arrays have no bees. Only a downshift can advance during unload.
+        local scan = not s.request or (b.scanTier or 0) > s.request.tier
+        local now = scan and self.io.time()
         local complete
-        if not b.nextScan or now >= b.nextScan then
+        if now and (not b.nextScan or now >= b.nextScan) then
+            b.scanTier = self.provided[a.address]
             b.nextScan = now + 0.25
             local workers = {}
             local views = {}
@@ -2031,6 +2143,7 @@ function E:array(a)
             end
         end
         if complete then
+            s.request, b.targetTier = nil, nil
             if not self:hold(a) then
                 return
             end
@@ -2685,6 +2798,15 @@ function F:form(fluidIndex)
             'number',
             nil,
             1,
+            2147483647
+        )
+        field(
+            '取料超时定位（秒，0 关闭）',
+            self.cfg,
+            'intakeTimeout',
+            'number',
+            nil,
+            0,
             2147483647
         )
         title('蜂群装载配置')
@@ -4172,6 +4294,10 @@ local phases = {
 }
 
 local function phase(e, b, s)
+    if b.intakeCheck then
+        local i = b.intakeCheck.first
+        return i and '节点 #' .. i .. ' 取料异常' or '已取料，等待整单确认'
+    end
     if s and s.bee then
         return (s.bee.loading and '装载 T' or '回收 T') .. s.bee.tier .. ' 蜂群'
     end
@@ -4204,6 +4330,28 @@ local function phase(e, b, s)
         end
     end
     return phases[b.phase]
+end
+
+function G:intakeWarning(e)
+    local admission = e.s.admission
+    if not admission or not admission.checkIndex then
+        return
+    end
+    local id = admission.problem
+    if id then
+        local check = e.s.arrays[id].batch.intakeCheck
+        return string.format(
+            '取料超时 · %s 节点 #%d %s%s',
+            self:clip(self:recordName(e.cfg, 'arrays', id), 19),
+            check.first,
+            check[check.first],
+            self.tab == 2 and '' or ' · 按 2 查看阵列'
+        )
+    end
+    if admission.nextRead then
+        return '取料超时 · 节点份数均符合分配，请检查公共原料子网的剩余物品'
+    end
+    return '取料超时 · 正在逐台检查传送节点'
 end
 
 function G:beeWait(e, a)
@@ -4274,14 +4422,16 @@ function G:runtime(e, refill)
             end
         end
     end
+    local warning = self:intakeWarning(e)
     self:put(
         2,
         2,
-        e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
+        warning
+            or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
             or e.ready and ''
             or '等待约束场完成当前周期',
         w - 3,
-        ink.green
+        warning and ink.amber or ink.green
     )
     self:put(
         2,
@@ -4348,7 +4498,8 @@ function G:runtime(e, refill)
     for _, c in ipairs(e.cfg.channels) do
         channels[#channels + 1] = {
             label = '接单：' .. self:recordName(e.cfg, 'channels', c),
-            status = e.s.admission and '本单取料中，已锁定下单接口'
+            status = warning and '取料超时，仍锁定下单接口'
+                or e.s.admission and '本单取料中，已锁定下单接口'
                 or e.status[c.id]
                 or '等待',
             error = e.errors[c.id],
@@ -4424,7 +4575,9 @@ function G:runtime(e, refill)
                         or ''
                     ),
                 left - 20,
-                e.errors[r.address] and ink.red or ink.text,
+                e.errors[r.address] and ink.red
+                    or b and b.intakeCheck and b.intakeCheck.first and ink.amber
+                    or ink.text,
                 bg
             )
         else
@@ -4481,7 +4634,13 @@ function G:runtime(e, refill)
             if b then
                 label, explanation = phase(e, b, s)
             end
+            local problem = not e.errors[row.address]
+                and b
+                and b.intakeCheck
+                and b.intakeCheck.first
             local detail = e.errors[row.address]
+                or problem and '请检查标出的传送节点、结构和输入总线。取齐后自动继续。'
+                or b and b.intakeCheck and label
                 or b and (b.phase == 'wait' or b.phase == 'return') and (explanation or label)
                 or e.status[row.address]
                 or label
@@ -4489,7 +4648,15 @@ function G:runtime(e, refill)
             local lines = self.u.wlen(detail) > w - 3 and 2 or 1
             self:put(2, h - 5, row.address, w - 3, ink.cyan)
             self:wrap(2, h - 4, detail, w - 3, lines, e.errors[row.address] and ink.red or ink.text)
-            if not e.errors[row.address] and lines == 1 then
+            if problem then
+                self:put(
+                    2,
+                    h - 3,
+                    '节点状态为超时检查结果，公共原料子网仍处于锁单状态。',
+                    w - 3,
+                    ink.amber
+                )
+            elseif not e.errors[row.address] and lines == 1 then
                 local leases = {}
                 for tier = 1, 10 do
                     local c = s and s.lease and s.lease[tier]
@@ -4587,7 +4754,9 @@ function G:arrayPanel(e, x, top, width, bottom)
                 .. '  |  '
                 .. (tier and '蜂群 T' .. tier or '未装载蜂群'),
         width,
-        e.errors[a.address] and ink.red or ink.green
+        e.errors[a.address] and ink.red
+            or b and b.intakeCheck and b.intakeCheck.first and ink.amber
+            or ink.green
     )
     local observed = (e.observations or {})[a.address]
     local views, workers = {}, {}
@@ -4625,6 +4794,10 @@ function G:arrayPanel(e, x, top, width, bottom)
             self:bar(x, y + 1, width - 16, ratio, color)
             self:put(x + width - 15, y + 1, string.format('%5.1f%%', ratio * 100), 6, color)
             self:put(x + width - 8, y + 1, status, 8, color)
+        elseif worker and b.intakeCheck and b.intakeCheck[i] then
+            local issue = b.intakeCheck[i] .. '，计划 ' .. worker.count .. ' 份'
+            self:put(x, y, '#' .. i .. '  ' .. issue, width, ink.amber)
+            self:put(x, y + 1, address, width, ink.dim)
         else
             local status = '空闲'
             if worker then
@@ -4634,7 +4807,7 @@ function G:arrayPanel(e, x, top, width, bottom)
                     status = observed and '本批完成' or '待读取'
                 else
                     local cached = (e.nodeCache or {})[address]
-                    local accepted = b.phase ~= 'admit' or worker.accepted
+                    local accepted = b.phase ~= 'admit' or worker.accepted or b.intakeCheck
                     status = (
                         accepted and '已取料 '
                         or cached and cached.worker == worker and cached.intake and '取料中 '
@@ -5484,13 +5657,15 @@ function R:scan()
     end
     -- Potential output is retained until every generator consuming that cell has finished.
     local capacity = e.U.total(e.stock) + e.U.total(pending)
+    -- Grants issued this tick are already reserved. Count only batches still waiting.
+    local waiting = e:waitingDemand()
     for _, b in ipairs(e.cfg.bands) do
         local m = self.materials[b.material]
         local free = (e.stock[m.condensate] or 0) - (e.reserved[m.condensate] or 0)
-        if free <= b.low or free < (e.waiting[m.condensate] or 0) then
+        if free <= b.low or free < (waiting[m.condensate] or 0) then
             self.s.active[b.material] = true
         end
-        if free >= math.max(b.high, e.waiting[m.condensate] or 0) then
+        if free >= math.max(b.high, waiting[m.condensate] or 0) then
             self.s.active[b.material] = false
         end
     end
@@ -5514,7 +5689,7 @@ function R:scan()
                 local m = self.materials[c.material]
                 local b = self.bands[c.material]
                 local target = (e.reserved[m.condensate] or 0)
-                    + math.max(b.high, e.waiting[m.condensate] or 0)
+                    + math.max(b.high, waiting[m.condensate] or 0)
                 local forecast = (e.stock[m.condensate] or 0) + (pending[m.condensate] or 0)
                 if
                     self.s.active[c.material]

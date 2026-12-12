@@ -83,6 +83,43 @@ local function ready(w)
     error('startup did not finish')
 end
 
+do
+    local w = make(2, 1, { nodes = 16 })
+    local faulty = w.components['a2:n16']
+    local set = faulty.setWorkAllowed
+    w.nodes['a2:n16'].allowed = true
+    faulty.setWorkAllowed = function()
+        error('offline')
+    end
+    local ok, err = pcall(w.boot)
+    assert(not ok and err:find('a2:n16', 1, true) and w.closed)
+    w.nodes['a1:n1'].allowed = true
+    w.e:pause()
+    assert(not w.nodes['a1:n1'].allowed and w.closed, 'cleanup must try other nodes')
+    faulty.setWorkAllowed = function()
+        return nil, 'node unavailable'
+    end
+    ok, err = pcall(w.boot)
+    assert(not ok and err:find('a2:n16', 1, true) and err:find('node unavailable', 1, true))
+    faulty.setWorkAllowed = set
+    w.boot()
+    w.finish()
+    assert(w.admitted == 1 and w.produced == 1)
+end
+print('  PASS an uncontrolled node blocks startup, cleanup and a fresh run still work')
+
+do
+    local w = make(1, 0)
+    w.nodes['a1:n2'].allowed = true
+    w.components.redstone.setOutput = function()
+        return nil, 'offline'
+    end
+    local ok, err = pcall(w.boot)
+    assert(not ok and err:find('锁定下单接口', 1, true))
+    assert(not w.nodes['a1:n2'].allowed, 'a broken gate must not skip subsequent stop attempts')
+end
+print('  PASS a failed gate lock blocks startup without skipping node shutdown')
+
 for _, arrays in ipairs({ 1, 6, 10, 30 }) do
     local w = make(arrays, 0, { nodes = 16 })
     w.share({ { tier = 1, slot = 1 }, { tier = 2, slot = 2 } })

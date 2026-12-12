@@ -466,6 +466,15 @@ function F:form(fluidIndex)
             1,
             2147483647
         )
+        field(
+            '取料超时定位（秒，0 关闭）',
+            self.cfg,
+            'intakeTimeout',
+            'number',
+            nil,
+            0,
+            2147483647
+        )
         title('蜂群装载配置')
         field('使用的蜂群池', x, 'beePool', 'choice', 'beePools')
         local pool = find(self.cfg.beePools, 'id', x.beePool)

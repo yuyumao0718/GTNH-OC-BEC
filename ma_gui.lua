@@ -335,6 +335,10 @@ local phases = {
 }
 
 local function phase(e, b, s)
+    if b.intakeCheck then
+        local i = b.intakeCheck.first
+        return i and '节点 #' .. i .. ' 取料异常' or '已取料，等待整单确认'
+    end
     if s and s.bee then
         return (s.bee.loading and '装载 T' or '回收 T') .. s.bee.tier .. ' 蜂群'
     end
@@ -367,6 +371,28 @@ local function phase(e, b, s)
         end
     end
     return phases[b.phase]
+end
+
+function G:intakeWarning(e)
+    local admission = e.s.admission
+    if not admission or not admission.checkIndex then
+        return
+    end
+    local id = admission.problem
+    if id then
+        local check = e.s.arrays[id].batch.intakeCheck
+        return string.format(
+            '取料超时 · %s 节点 #%d %s%s',
+            self:clip(self:recordName(e.cfg, 'arrays', id), 19),
+            check.first,
+            check[check.first],
+            self.tab == 2 and '' or ' · 按 2 查看阵列'
+        )
+    end
+    if admission.nextRead then
+        return '取料超时 · 节点份数均符合分配，请检查公共原料子网的剩余物品'
+    end
+    return '取料超时 · 正在逐台检查传送节点'
 end
 
 function G:beeWait(e, a)
@@ -437,14 +463,16 @@ function G:runtime(e, refill)
             end
         end
     end
+    local warning = self:intakeWarning(e)
     self:put(
         2,
         2,
-        e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
+        warning
+            or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
             or e.ready and ''
             or '等待约束场完成当前周期',
         w - 3,
-        ink.green
+        warning and ink.amber or ink.green
     )
     self:put(
         2,
@@ -511,7 +539,8 @@ function G:runtime(e, refill)
     for _, c in ipairs(e.cfg.channels) do
         channels[#channels + 1] = {
             label = '接单：' .. self:recordName(e.cfg, 'channels', c),
-            status = e.s.admission and '本单取料中，已锁定下单接口'
+            status = warning and '取料超时，仍锁定下单接口'
+                or e.s.admission and '本单取料中，已锁定下单接口'
                 or e.status[c.id]
                 or '等待',
             error = e.errors[c.id],
@@ -587,7 +616,9 @@ function G:runtime(e, refill)
                         or ''
                     ),
                 left - 20,
-                e.errors[r.address] and ink.red or ink.text,
+                e.errors[r.address] and ink.red
+                    or b and b.intakeCheck and b.intakeCheck.first and ink.amber
+                    or ink.text,
                 bg
             )
         else
@@ -644,7 +675,13 @@ function G:runtime(e, refill)
             if b then
                 label, explanation = phase(e, b, s)
             end
+            local problem = not e.errors[row.address]
+                and b
+                and b.intakeCheck
+                and b.intakeCheck.first
             local detail = e.errors[row.address]
+                or problem and '请检查标出的传送节点、结构和输入总线。取齐后自动继续。'
+                or b and b.intakeCheck and label
                 or b and (b.phase == 'wait' or b.phase == 'return') and (explanation or label)
                 or e.status[row.address]
                 or label
@@ -652,7 +689,15 @@ function G:runtime(e, refill)
             local lines = self.u.wlen(detail) > w - 3 and 2 or 1
             self:put(2, h - 5, row.address, w - 3, ink.cyan)
             self:wrap(2, h - 4, detail, w - 3, lines, e.errors[row.address] and ink.red or ink.text)
-            if not e.errors[row.address] and lines == 1 then
+            if problem then
+                self:put(
+                    2,
+                    h - 3,
+                    '节点状态为超时检查结果，公共原料子网仍处于锁单状态。',
+                    w - 3,
+                    ink.amber
+                )
+            elseif not e.errors[row.address] and lines == 1 then
                 local leases = {}
                 for tier = 1, 10 do
                     local c = s and s.lease and s.lease[tier]
@@ -750,7 +795,9 @@ function G:arrayPanel(e, x, top, width, bottom)
                 .. '  |  '
                 .. (tier and '蜂群 T' .. tier or '未装载蜂群'),
         width,
-        e.errors[a.address] and ink.red or ink.green
+        e.errors[a.address] and ink.red
+            or b and b.intakeCheck and b.intakeCheck.first and ink.amber
+            or ink.green
     )
     local observed = (e.observations or {})[a.address]
     local views, workers = {}, {}
@@ -788,6 +835,10 @@ function G:arrayPanel(e, x, top, width, bottom)
             self:bar(x, y + 1, width - 16, ratio, color)
             self:put(x + width - 15, y + 1, string.format('%5.1f%%', ratio * 100), 6, color)
             self:put(x + width - 8, y + 1, status, 8, color)
+        elseif worker and b.intakeCheck and b.intakeCheck[i] then
+            local issue = b.intakeCheck[i] .. '，计划 ' .. worker.count .. ' 份'
+            self:put(x, y, '#' .. i .. '  ' .. issue, width, ink.amber)
+            self:put(x, y + 1, address, width, ink.dim)
         else
             local status = '空闲'
             if worker then
@@ -797,7 +848,7 @@ function G:arrayPanel(e, x, top, width, bottom)
                     status = observed and '本批完成' or '待读取'
                 else
                     local cached = (e.nodeCache or {})[address]
-                    local accepted = b.phase ~= 'admit' or worker.accepted
+                    local accepted = b.phase ~= 'admit' or worker.accepted or b.intakeCheck
                     status = (
                         accepted and '已取料 '
                         or cached and cached.worker == worker and cached.intake and '取料中 '

@@ -23,7 +23,7 @@ local e = {
     U = U,
     now = 0,
     reserved = {},
-    waiting = {},
+    arrays = {},
     save = function() end,
     log = {
         size = function()
@@ -59,7 +59,8 @@ e.io = {
         }
     end,
 }
-e.stockRead = dofile(ROOT .. 'ma_core.lua').stockRead
+local E = dofile(ROOT .. 'ma_core.lua')
+e.stockRead, e.waitingDemand = E.stockRead, E.waitingDemand
 local refill = R.new(e)
 refill:tick()
 calls = { cells = 0, generators = 0, stock = 0 }

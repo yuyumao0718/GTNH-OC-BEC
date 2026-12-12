@@ -196,6 +196,78 @@ print(
 )
 
 for _, count in ipairs({ 6, 10, 30 }) do
+    local w = make(count, count * 16, { nodes = 16, stageTicks = 150 })
+    w.stock.entangled_neutronium = 1e5
+    local cells = { { tier = 2, slot = 1 } }
+    for i = 1, count do
+        cells[#cells + 1] = { tier = 1, box = math.floor(i / 27) + 1, slot = i % 27 + 1 }
+    end
+    w.share(cells)
+    w.boot()
+    for _ = 1, 500 do
+        w.tick()
+        local queued = 0
+        for _, s in pairs(w.state.arrays) do
+            if s.request and s.request.tier == 2 then
+                queued = queued + 1
+            end
+        end
+        if queued == count - 1 then
+            break
+        end
+    end
+    local reads = {}
+    for id, n in pairs(w.nodes) do
+        local s = w.state.arrays[n.array]
+        if s.request then
+            assert(s.batch.phase == 'run' and not s.bee and not s.lease and s.request.tier == 2)
+            reads[#reads + 1] = watch(w.components[id], { 'hasWork', 'getWorkProgress' })
+        end
+    end
+    assert(#reads == (count - 1) * 16)
+    w.e:requestStop()
+    for _ = 1, 100 do
+        w.tick()
+    end
+    local calls = 0
+    for _, c in ipairs(reads) do
+        calls = calls + (c.hasWork or 0) + (c.getWorkProgress or 0)
+    end
+    assert(calls == 0, 'queued arrays polled inactive nodes: ' .. calls)
+    w.finish(count * 200)
+    assert(w.e:drain())
+    for _, c in ipairs(reads) do
+        assert(c.getWorkProgress, 'progress reads must resume after loading')
+    end
+    print(
+        '  PASS ' .. count .. ' arrays share one T2 set, no progress polling while queued, drain OK'
+    )
+end
+
+do
+    -- A higher tier can finish the next stage before the unloading ME-IO port returns.
+    local w = make(2, 2, { nodes = 1, stageTicks = 200, beeIoTicks = 4 })
+    w.lowTier, w.highTier = 2, 1
+    w.share({ { tier = 2, slot = 1 }, { tier = 2, slot = 2 }, { tier = 1, slot = 3 } })
+    w.boot()
+    for _ = 1, 500 do
+        w.tick()
+        if w.arrays.a1.enabled and w.arrays.a2.enabled then
+            break
+        end
+    end
+    local first, second = w.state.arrays.a1, w.state.arrays.a2
+    w.nodes['a1:n1'].progress, w.nodes['a2:n1'].progress = 210, 398
+    first.batch.nextScan, second.batch.nextScan = nil, nil
+    for _ = 1, 20 do
+        w.tick()
+    end
+    assert(w.arrays.a1.tier == 1 and second.done == 1 and not second.request)
+    w.finish()
+end
+print('  PASS a downshift which finishes during unload leaves the queue without borrowing again')
+
+for _, count in ipairs({ 6, 10, 30 }) do
     local w = make(count, count * 16, { nodes = 16, stageTicks = 2000 })
     w.stock.entangled_neutronium = 1e8
     w.cfg.fieldLimit = 1e9

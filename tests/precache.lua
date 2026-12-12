@@ -120,3 +120,45 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     C.validate(ex.cfg, ex.component, U)
 end
 print('PASS fixed precache cells and single-toggle touch path at three resolutions')
+
+local make = assert(loadfile(ROOT .. 'tests/simplified.lua'))('fixture')
+local fluid = M[1].condensate
+local function world(arrays, count)
+    local w = make(arrays, count)
+    w.addFeed('raw', 1)
+    w.stock[fluid] = 1200
+    w.cfg.bands[1].low, w.cfg.bands[1].high = 100, 400
+    w.boot()
+    return w
+end
+
+do
+    local w = world(1, 5)
+    for _ = 1, 100 do
+        w.tick()
+        if w.nodes['a1:n1'].allowed then
+            break
+        end
+    end
+    w.advance()
+    assert(w.admitted == 5 and w.produced == 0)
+    w.e:pause()
+    w.boot()
+    w.finish()
+    assert(
+        w.stock[fluid] == 480 and not w.refills,
+        'recovered grant must not also count as waiting'
+    )
+end
+
+do
+    local w = world(2, 0)
+    w.state.arrays.a1.batch = { phase = 'wait', reserve = { [fluid] = 720 } }
+    assert(w.e:resources())
+    local late = { phase = 'wait', reserve = { [fluid] = 576 } }
+    w.state.arrays.a2.batch = late
+    assert(w.e:grant(late))
+    w.r:scan()
+    assert(w.state.refill.feeds.raw.loading, 'a late grant must not hide another array in need')
+end
+print('PASS precache counts each waiting batch once, including same-tick grants and restart')

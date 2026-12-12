@@ -153,6 +153,20 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
     canvas.save(out / f'ae-intake-{width}.png')
     if width == 160:
         canvas.save(root / 'wiki' / 'ae-intake.png')
+    lua.execute('''
+      local make=assert(loadfile(ROOT..'tests/simplified.lua'))('fixture')
+      local w=make(6,960,{nodes=16})
+      w.stock.entangled_neutronium=1e6
+      w.components['a6:n1'].setWorkAllowed=function() end
+      for i=1,300 do w.tick() end
+      assert(w.state.admission.problem=='a6' and w.admitted==950)
+      ui.tab=2; ui.selected[2]=6; ui.nodeOnly=screen_w<120
+      ui:runtime(w.e,w.r)
+      ui.selected[2]=1; ui.nodeOnly=false
+    ''')
+    canvas.save(out / f'intake-timeout-{width}.png')
+    if width == 160:
+        canvas.save(root / 'wiki' / 'intake-timeout.png')
     lua.execute('ui.tab=2')
     lua.execute('''
       local make=assert(loadfile(ROOT..'tests/simplified.lua'))('fixture')

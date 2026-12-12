@@ -167,6 +167,61 @@ print(
 )
 
 do
+    local w = make(1, 16, { nodes = 16, stageTicks = 40 })
+    for _ = 1, 100 do
+        w.tick()
+        if w.nodes['a1:n1'].progress == 10 then
+            break
+        end
+    end
+    assert(w.nodes['a1:n1'].progress == 10 and w.arrays.a1.tier == 1)
+    local calls, faults = observe(w)
+    for id in pairs(calls) do
+        faults[id] = 'none'
+    end
+    w.boot()
+    for id in pairs(calls) do
+        faults[id] = nil
+    end
+    for _ = 1, 19 do
+        w.tick()
+        assert(not w.e.recovered and w.closed and calls['a1:n1'].tier == 1)
+    end
+    w.tick()
+    assert(w.e.provided.a1 == 1 and calls['a1:n1'].tier == 2 and calls['a1:n2'].tier == 1)
+    w.finish()
+    assert(w.produced == 16 and w.admitted == 16)
+end
+print('  PASS an installed set invisible on boot is found after one second and work resumes')
+
+do
+    local w = make(3, 0, { nodes = 2 })
+    w.share({
+        { tier = 1, slot = 1 },
+        { tier = 1, slot = 2 },
+        { tier = 1, slot = 3 },
+    })
+    w.boot()
+    change(w, w.cfg.arrays[1], 1)
+    change(w, w.cfg.arrays[2], 1)
+    assert(not w.e:bees(w.cfg.arrays[3], w.state.arrays.a3, 1))
+    w.advance()
+    local calls, faults = observe(w)
+    faults['a2:n1'], faults['a2:n2'] = 'none', 'zero'
+    w.boot()
+    local ok, err = pcall(function()
+        for _ = 1, 50 do
+            w.tick()
+        end
+    end)
+    assert(not ok and err:find('ender', 1, true) and err:find('T1', 1, true))
+    assert(w.closed and not w.e.recovered)
+    assert(calls['a2:n1'].tier == 2 and calls['a2:n2'].tier == 2)
+    assert(calls['a1:n1'].tier == 1 and calls['a3:n1'].tier == 1)
+end
+print('  PASS persistent missing set stops startup; same-tier sets in transit count separately')
+
+do
     local w = make(2, 0, { nodes = 3 })
     w.share({ { tier = 1, slot = 1, count = 32 }, { tier = 2, slot = 2, count = 32 } })
     local _, faults = observe(w)

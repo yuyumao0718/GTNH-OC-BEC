@@ -21,7 +21,7 @@ local function world()
 end
 
 local function scan(w)
-    w.e.reserved, w.e.waiting = {}, {}
+    w.e.reserved = {}
     w.e.now = w.time / 20
     w.r:scan()
 end

@@ -59,6 +59,78 @@ local function untilPhase(w, phase)
 end
 
 do
+    local ex = dofile(ROOT .. 'examples/two-arrays.lua')
+    ex.cfg.intakeTimeout = nil
+    assert(C.defaults(ex.cfg).intakeTimeout == 10)
+    local editor = F.new(newUI({ 160, 50 }), ex.cfg, ex.component, {
+        U = U,
+        write = function() end,
+        draft = function() end,
+    })
+    local label = '取料超时定位（秒，0 关闭）'
+    editor:act('tab:3')
+    editor:activate(field(editor, label))
+    editor:event('clipboard', 'keyboard', '0')
+    click(editor, 'confirm-edit')
+    editor:act('select:2')
+    assert(field(editor, label).get() == 0 and C.validate(ex.cfg, ex.component, U))
+    ex.cfg.intakeTimeout = -1
+    assert(not pcall(C.validate, ex.cfg, ex.component, U))
+end
+print('  PASS timeout defaults to ten seconds and is shared by all array settings')
+
+do
+    local w = make(2, 64, { nodes = 16 })
+    w.cfg.intakeTimeout = 1
+    w.components['a2:n2'].setMaxParallel = function()
+        w.nodes['a2:n2'].max = 1
+    end
+    w.components['a2:n3'].getParallelRecipesInProgress = function()
+        error('offline')
+    end
+    for _ = 1, 60 do
+        w.tick()
+    end
+    assert(not next(w.e.errors) and w.closed and w.state.admission.problem == 'a2')
+    for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
+        local ui = newUI(size)
+        ui:runtime(w.e, w.r)
+        assert(text(ui):find('取料超时 · 观测阵列 2 节点 #2', 1, true))
+        ui.tab, ui.selected[2], ui.nodeOnly = 2, 2, true
+        ui:runtime(w.e, w.r)
+        local screen = text(ui)
+        assert(screen:find('#2  实际取料 1 份，计划 2 份', 1, true))
+        assert(screen:find('#3  无法读取节点', 1, true) and screen:find('a2:n3', 1, true))
+        assert(screen:find('#1  已取料 2 份', 1, true))
+    end
+end
+print('  PASS timeout shows the affected array, short intake, unreachable node and addresses')
+
+do
+    local w = make(1, 16, { nodes = 16 })
+    w.cfg.intakeTimeout = 1
+    local receiver = w.components.receiver
+    local read = receiver.getItemsInNetwork
+    receiver.getItemsInNetwork = function()
+        if w.admitted == 16 then
+            return { { name = 'extra', damage = 0, size = 1 } }
+        end
+        return read()
+    end
+    for _ = 1, 60 do
+        w.tick()
+    end
+    local ui = newUI({ 80, 25 })
+    ui:runtime(w.e, w.r)
+    assert(w.closed and text(ui):find('请检查公共原料子网', 1, true))
+    receiver.getItemsInNetwork = read
+    w.finish()
+    ui:runtime(w.e, w.r)
+    assert(not text(ui):find('取料超时', 1, true))
+end
+print('  PASS unexpected AE remainder points to the subnet and clears after the balance matches')
+
+do
     local ex = dofile(ROOT .. 'examples/shared-bees.lua')
     assert(C.validate(ex.cfg, ex.component, U))
     local a, b = ex.cfg.arrays[1], ex.cfg.arrays[2]

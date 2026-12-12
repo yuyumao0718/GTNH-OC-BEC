@@ -266,13 +266,15 @@ function R:scan()
     end
     -- Potential output is retained until every generator consuming that cell has finished.
     local capacity = e.U.total(e.stock) + e.U.total(pending)
+    -- Grants issued this tick are already reserved. Count only batches still waiting.
+    local waiting = e:waitingDemand()
     for _, b in ipairs(e.cfg.bands) do
         local m = self.materials[b.material]
         local free = (e.stock[m.condensate] or 0) - (e.reserved[m.condensate] or 0)
-        if free <= b.low or free < (e.waiting[m.condensate] or 0) then
+        if free <= b.low or free < (waiting[m.condensate] or 0) then
             self.s.active[b.material] = true
         end
-        if free >= math.max(b.high, e.waiting[m.condensate] or 0) then
+        if free >= math.max(b.high, waiting[m.condensate] or 0) then
             self.s.active[b.material] = false
         end
     end
@@ -296,7 +298,7 @@ function R:scan()
                 local m = self.materials[c.material]
                 local b = self.bands[c.material]
                 local target = (e.reserved[m.condensate] or 0)
-                    + math.max(b.high, e.waiting[m.condensate] or 0)
+                    + math.max(b.high, waiting[m.condensate] or 0)
                 local forecast = (e.stock[m.condensate] or 0) + (pending[m.condensate] or 0)
                 if
                     self.s.active[c.material]

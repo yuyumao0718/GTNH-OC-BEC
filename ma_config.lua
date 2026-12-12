@@ -34,6 +34,7 @@ C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
     num('singularityWait', '算力奇点等待阈值（秒）', 300, 1),
+    num('intakeTimeout', '取料超时定位（秒，0 关闭）', 10),
     list('inventories', '元件容器连接', {
         idField(),
         dev('transposer', '连接容器的转运器', 'transposer'),
