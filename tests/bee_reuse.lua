@@ -40,15 +40,13 @@ do
     local w = repeated()
     assert(w.minimumWrites() == 0)
     w.finish(10000)
-    assert(w.minimumWrites() == 16, 'minimum parallel was rewritten between orders')
+    assert(w.minimumWrites() == 0, 'unchanged minimum parallel was rewritten')
     assert(w.moves == 2 and w.state.arrays.a1.reuse)
     w.assertPool()
     drain(w)
     assert(w.moves == 4, 'ten same-tier orders should load once and return once')
 end
-print(
-    '  PASS ten same-tier orders reuse bees and set minimum parallel only on first intake'
-)
+print('  PASS ten same-tier orders reuse bees and never rewrite a correct minimum')
 
 for _, phase in ipairs({ 'idle', 'admit', 'wait', 'run' }) do
     local w = repeated()
@@ -81,7 +79,7 @@ for _, phase in ipairs({ 'idle', 'admit', 'wait', 'run' }) do
     w.boot(U.copy(w.saved))
     w.finish(10000)
     assert(w.produced == 160 and w.admitted == 160 and w.moves == 2)
-    assert(w.minimumWrites() == 32, 'the new run sets minimum parallel on its first intake')
+    assert(w.minimumWrites() == 0, 'restart must reuse the live minimum parallel')
     drain(w)
 end
 print('  PASS retained bees resume idle, intake, pre-start and running orders without another load')

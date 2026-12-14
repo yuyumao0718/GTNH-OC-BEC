@@ -66,6 +66,45 @@ print(
 
 do
     local w = running()
+    local calls, checks, progress, status = 0, 0, 0, 0
+    for address in pairs(w.nodes) do
+        local p = w.components[address]
+        local read, get, has = p.getConsumedCondensate, p.getWorkProgress, p.hasWork
+        p.getConsumedCondensate = function()
+            calls = calls + 1
+            return read()
+        end
+        p.getWorkProgress = function()
+            progress = progress + 1
+            return get()
+        end
+        p.hasWork = function()
+            status = status + 1
+            return has()
+        end
+    end
+    w.e.io.pulse = function()
+        checks = checks + 1
+        assert(calls == 4 * checks - 2, 'inspect input midway through each four-node slice')
+    end
+    for i = 1, 8 do
+        assert(
+            w.e:resources(true) == (i == 8),
+            'do not waste an extra pass after the final four reads'
+        )
+    end
+    assert(calls == 32 and checks == 8 and w.e.resourcesFresh)
+    w.e.io.pulse = nil
+    for _, a in ipairs(w.cfg.arrays) do
+        w.state.arrays[a.address].batch.nextScan = nil
+        w.e:array(a)
+    end
+    assert(progress == 32 and status == 32, 'one progress read and one completion check per worker')
+end
+print('  PASS input service during scans, complete final slice and two reads per active worker')
+
+do
+    local w = running()
     resources(w.e)
     local before =
         { reserved = U.copy(w.e.reserved), free = U.copy(w.e.free), stock = U.copy(w.e.stock) }
@@ -75,7 +114,7 @@ do
         return pulses == 1
     end
     assert(not w.e:resources(true))
-    assert(w.e:pulse() and pulses == 1)
+    assert(pulses == 1, 'resource sampling must poll input before publishing the snapshot')
     w.e:pause()
     assert(not w.e.resourceScan)
     assert(

@@ -181,6 +181,32 @@ do
 end
 print('  PASS a changed node binding is scanned and its existing task is recovered')
 
+do
+    local w = make(6, 96, { nodes = 16, stageTicks = 400 })
+    for _ = 1, 100 do
+        w.tick()
+        if w.admitted == 96 then
+            break
+        end
+    end
+    assert(w.admitted == 96)
+    w.boot(w.saved)
+    local checks = 0
+    w.e.io.pulse = function()
+        checks = checks + 1
+        return checks == 17
+    end
+    w.e.ready = true
+    w.e:tick()
+    assert(checks == 17 and not w.e.recovered and not w.e.reserved and w.closed)
+    assert(w.state.arrays.a1.batch and not w.state.arrays.a2.batch)
+    w.e:pause()
+    w.boot(w.saved)
+    w.finish(5000)
+    assert(w.admitted == 96 and w.produced == 96)
+end
+print('  PASS interrupt inside six-array takeover, resume from machines without taking new input')
+
 for _, arrays in ipairs({ 1, 6, 10, 30 }) do
     assert(U.equal(measure(arrays, false), measure(arrays, true)))
     print(

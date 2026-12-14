@@ -120,10 +120,13 @@ do
     local a = w.cfg.arrays[1]
     local calls = {}
     for _, n in ipairs(a.nodes) do
-        calls[n.address] = watch(
-            w.components[n.address],
-            { 'setMinParallel', 'setMaxParallel', 'setWorkAllowed', 'getRequiredCondensate' }
-        )
+        calls[n.address] = watch(w.components[n.address], {
+            'getParameters',
+            'setMinParallel',
+            'setMaxParallel',
+            'setWorkAllowed',
+            'getRequiredCondensate',
+        })
     end
     for _ = 1, 100 do
         w.tick()
@@ -137,7 +140,12 @@ do
         w.e:array(a)
     end
     for _, c in pairs(calls) do
-        assert(c.setMinParallel == 1 and c.setMaxParallel == 1 and c.setWorkAllowed == 1)
+        assert(
+            c.getParameters == 1
+                and not c.setMinParallel
+                and c.setMaxParallel == 1
+                and c.setWorkAllowed == 1
+        )
     end
     w.advance()
     local delayed = w.components[a.nodes[2].address]
@@ -172,17 +180,24 @@ local function running()
     error('ordinary batch did not start')
 end
 
-for _, second in ipairs({ false, true }) do
+for _, duringRead in ipairs({ false, true }) do
     local w, a, s = running()
     local first = s.batch.workers[1]
-    local node, count = w.components[first.address], 0
-    node.hasWork = function()
-        count = count + 1
-        return second and count == 1
+    local node = w.components[first.address]
+    local active = duringRead
+    node.getWorkProgress = function()
+        local progress = active and 1 or 0
+        active = false
+        return progress
     end
-    w.e:array(a)
-    assert(count == (second and 2 or 1))
+    node.hasWork = function()
+        return active
+    end
     local calls = watch(node, { 'hasWork', 'getWorkProgress', 'getConsumedCondensate' })
+    w.e:array(a)
+    assert(calls.getWorkProgress == 1 and calls.hasWork == 1)
+    assert(w.e:worker(first).done and not w.e.observations[a.address][1])
+    calls.getWorkProgress, calls.hasWork = nil, nil
     for _ = 1, 4 do
         w.e:array(a)
         w.e:remaining(s)
@@ -192,7 +207,7 @@ for _, second in ipairs({ false, true }) do
     assert(not next(w.e.nodeCache), 'restart must rebuild runtime completion observations')
 end
 print(
-    '  PASS completion at either hasWork check suppresses further reads only for this runtime batch'
+    '  PASS completion before or during the progress read suppresses further reads for this batch'
 )
 
 for _, count in ipairs({ 6, 10, 30 }) do

@@ -226,6 +226,9 @@ local function world(arrayCount, orders, options)
                     n.allowed = v
                 end,
                 setSpeedDivisor = function() end,
+                getParameters = function()
+                    return { minParallel = n.min, maxParallel = n.max, speedDivisor = 1 }
+                end,
                 setMinParallel = function(v)
                     n.min = v
                 end,

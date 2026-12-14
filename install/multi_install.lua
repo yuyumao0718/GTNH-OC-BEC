@@ -149,6 +149,7 @@ local ok, err = xpcall(function()
         local state = store.read('multi.state') or {}
         engine = Core.new(cfg, state, {
             proxy = component.proxy,
+            methods = component.methods,
             time = computer.uptime,
             startup = progress,
             save = function(s)
@@ -1157,8 +1158,11 @@ function E:remaining(s, visit)
     for _, w in ipairs(b.workers) do
         local cached = self:worker(w)
         if not cached.done and not cached.full then
-            local consumed = self.io.proxy(w.address).getConsumedCondensate()
-            -- Completion can clear the recipe during the callback.
+            if visit then
+                visit()
+            end
+            -- A suspended scan may resume after this worker finished.
+            local consumed = not cached.done and self.io.proxy(w.address).getConsumedCondensate()
             if consumed then
                 local full = true
                 for k, v in pairs(unit) do
@@ -1168,9 +1172,6 @@ function E:remaining(s, visit)
                     full = full and left == 0
                 end
                 cached.full = full
-            end
-            if visit then
-                visit()
             end
         end
     end
@@ -1212,11 +1213,12 @@ function E:resources(force)
             local reserved = {}
             local reads = 0
             local function visit()
-                reads = reads + 1
-                if reads == 4 then
+                -- Yield before the next read, never just to publish a finished scan.
+                if reads == 4 or (reads == 2 and self:pulse()) then
                     reads = 0
                     coroutine.yield(false)
                 end
+                reads = reads + 1
             end
             for i, a in ipairs(self.arrays) do
                 if not self.reserved then
@@ -1940,6 +1942,9 @@ function E:recover(a, s)
             running = running
                 or n.getWorkProgress() > 0
                 or self.U.total(n.getConsumedCondensate() or {}) > 0
+            if self:pulse() then
+                return true
+            end
         end
     end
     self:startup('接管节点任务', a, #a.nodes, #a.nodes)
@@ -2004,6 +2009,29 @@ function E:recover(a, s)
     end
 end
 
+-- Read both limits directly on first use. Older drivers without getParameters
+-- still initialize both limits as before.
+function E:parallel(w)
+    local maximum = self.maxParallel[w.address]
+    if maximum == w.count then
+        return false
+    end
+    local node = self.io.proxy(w.address)
+    local minimum = 1
+    if not maximum then
+        local params = node.getParameters and assert(node.getParameters()) or {}
+        minimum, maximum = params.minParallel, params.maxParallel
+    end
+    if minimum ~= 1 then
+        checkWrite(node.setMinParallel(1))
+    end
+    if maximum ~= w.count then
+        checkWrite(node.setMaxParallel(w.count))
+    end
+    self.maxParallel[w.address] = w.count
+    return minimum ~= 1 or maximum ~= w.count
+end
+
 function E:array(a)
     local s = self.s.arrays[a.address]
     local b = s.batch
@@ -2048,24 +2076,42 @@ function E:array(a)
                 pending[#pending + 1] = w
             end
         end
-        if #pending > 0 and not self.intakePrepared then
-            self.intakePrepared = true
-            local deadline = self.processing and self.io.time() + 0.15
+        if #pending > 0 and not self.intakeBusy then
             for index, w in ipairs(pending) do
-                if self.maxParallel[w.address] ~= w.count then
-                    local node = self.io.proxy(w.address)
-                    if not self.maxParallel[w.address] then
-                        node.setMinParallel(1)
+                if self:parallel(w) then
+                    if self.deferredParallel == nil then
+                        local methods = self.io.methods and self.io.methods(w.address)
+                        self.deferredParallel = methods and methods.setMaxParallel or false
                     end
-                    node.setMaxParallel(w.count)
-                    self.maxParallel[w.address] = w.count
+                    if self.deferredParallel then
+                        b.lastWrite = w
+                    else
+                        self.intakeBusy = true
+                    end
                     if self:pulse() then
                         return
                     end
-                    if deadline and index < #pending and self.io.time() >= deadline then
-                        return
+                    if self.intakeDeadline and self.io.time() >= self.intakeDeadline then
+                        self.intakeBusy = true
+                        if index < #pending then
+                            return
+                        end
                     end
                 end
+            end
+            -- Release drivers queue limit writes separately from enableWorking.
+            -- The last changed node confirms the ordered OC queue has caught up.
+            if b.lastWrite then
+                local node = self.io.proxy(b.lastWrite.address)
+                local params = node.getParameters and assert(node.getParameters())
+                    or {
+                        minParallel = node.getMinParallel(),
+                        maxParallel = node.getMaxParallel(),
+                    }
+                if params.maxParallel ~= b.lastWrite.count or params.minParallel ~= 1 then
+                    return
+                end
+                b.lastWrite = nil
             end
             for _, w in ipairs(pending) do
                 self.io.proxy(w.address).setWorkAllowed(true)
@@ -2117,11 +2163,10 @@ function E:array(a)
                 local cached = self:worker(w)
                 if not cached.done then
                     local n = self.io.proxy(w.address)
-                    local progress = n.hasWork() and n.getWorkProgress()
+                    -- Progress is also readable on idle nodes. Check for completion after reading it.
+                    local progress = n.getWorkProgress()
                     if progress and n.hasWork() then
                         local tier = self.N.requested(meta.steps, progress)
-                        workers[#workers + 1] =
-                            { progress = progress, tier = tier, address = w.address }
                         views[index] = {
                             address = w.address,
                             progress = progress,
@@ -2129,6 +2174,7 @@ function E:array(a)
                             parallel = w.count,
                             length = meta.steps[#meta.steps].finish,
                         }
+                        workers[#workers + 1] = views[index]
                     else
                         cached.done = true
                     end
@@ -2203,7 +2249,7 @@ end
 
 function E:arrayTick(a)
     local s = self.s.arrays[a.address]
-    local processing = s.batch and s.batch.phase == 'run'
+    local phase = s.batch and s.batch.phase
     if not self.errors[a.address] then
         local ok, err = pcall(self.array, self, a)
         if not ok then
@@ -2218,7 +2264,7 @@ function E:arrayTick(a)
             end
         end
     end
-    if processing or s.bee then
+    if phase == 'run' or phase == 'admit' or s.bee then
         return self:pulse()
     end
 end
@@ -2268,8 +2314,8 @@ function E:tick()
             end
         end
         for _, a in ipairs(self.arrays) do
-            if not self.idleArrays[a.address] then
-                self:recover(a, self.s.arrays[a.address])
+            if not self.idleArrays[a.address] and self:recover(a, self.s.arrays[a.address]) then
+                return
             end
         end
         self.idleArrays = nil
@@ -2297,9 +2343,8 @@ function E:tick()
     if not self.errors[self.cfg.channels[1].id] then
         self:schedule()
     end
-    self.intakePrepared = false
     self.processing = false
-    -- Service existing work before preparing the next whole array for intake.
+    -- Service active arrays first. Arrays needing no parameter writes can open in the same pass.
     for _, a in ipairs(self.arrays) do
         local b = self.s.arrays[a.address].batch
         if (not b or b.phase ~= 'admit' and b.phase ~= 'wait') and self:arrayTick(a) then
@@ -2312,6 +2357,8 @@ function E:tick()
     if self:prepareArrays() then
         return
     end
+    self.intakeBusy = false
+    self.intakeDeadline = self.processing and self.io.time() + 0.15
     for _, a in ipairs(self.arrays) do
         local b = self.s.arrays[a.address].batch
         if b and b.phase == 'admit' and self:arrayTick(a) then
@@ -4114,6 +4161,22 @@ function G:wrap(x, y, text, width, lines, color)
     end
 end
 
+-- Spans are in paint order, so a later span can bridge a gap to an earlier one.
+local function covered(row, first, last, u)
+    repeat
+        local start = first
+        for _, span in ipairs(row) do
+            if span[1] <= first then
+                first = math.max(first, span[1] + u.wlen(span[2]))
+                if first > last then
+                    return true
+                end
+            end
+        end
+    until first == start
+    return false
+end
+
 function G:paint()
     local w, h = self.w, self.h
     if w ~= self.width or h ~= self.height then
@@ -4133,11 +4196,14 @@ function G:paint()
     end
     for y, row in ipairs(self.rows) do
         local previous = self.cache[y]
+        local clear = not previous
         local first, last = w + 1, 0
         local function include(span)
             if span and span[2] ~= '' then
+                local edge = span[1] + self.u.wlen(span[2]) - 1
                 first = math.min(first, span[1])
-                last = math.max(last, span[1] + self.u.wlen(span[2]) - 1)
+                last = math.max(last, edge)
+                return edge
             end
         end
         if not previous then
@@ -4153,13 +4219,16 @@ function G:paint()
                     or a[3] ~= b[3]
                     or a[4] ~= b[4]
                 then
-                    include(a)
-                    include(b)
+                    local edge, oldEdge = include(a), include(b)
+                    -- Only previously occupied cells can leave stale text or colors.
+                    if not clear and oldEdge and (not edge or a[1] > b[1] or edge < oldEdge) then
+                        clear = not covered(row, b[1], oldEdge, self.u)
+                    end
                 end
             end
         end
         if last >= first then
-            -- Include overlapping backgrounds and whole wide characters before clearing.
+            -- Include overlapping backgrounds and whole wide characters before repainting.
             local changed
             repeat
                 local left, right = first, last
@@ -4172,8 +4241,10 @@ function G:paint()
                 end
                 changed = left ~= first or right ~= last
             until not changed
-            colors(ink.text, ink.bg)
-            self.gpu.set(first, y, string.rep(' ', last - first + 1))
+            if clear then
+                colors(ink.text, ink.bg)
+                self.gpu.set(first, y, string.rep(' ', last - first + 1))
+            end
             for _, s in ipairs(row) do
                 if s[2] ~= '' and s[1] <= last and s[1] + self.u.wlen(s[2]) > first then
                     colors(s[3], s[4])

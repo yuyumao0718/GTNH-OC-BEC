@@ -155,6 +155,22 @@ function G:wrap(x, y, text, width, lines, color)
     end
 end
 
+-- Spans are in paint order, so a later span can bridge a gap to an earlier one.
+local function covered(row, first, last, u)
+    repeat
+        local start = first
+        for _, span in ipairs(row) do
+            if span[1] <= first then
+                first = math.max(first, span[1] + u.wlen(span[2]))
+                if first > last then
+                    return true
+                end
+            end
+        end
+    until first == start
+    return false
+end
+
 function G:paint()
     local w, h = self.w, self.h
     if w ~= self.width or h ~= self.height then
@@ -174,11 +190,14 @@ function G:paint()
     end
     for y, row in ipairs(self.rows) do
         local previous = self.cache[y]
+        local clear = not previous
         local first, last = w + 1, 0
         local function include(span)
             if span and span[2] ~= '' then
+                local edge = span[1] + self.u.wlen(span[2]) - 1
                 first = math.min(first, span[1])
-                last = math.max(last, span[1] + self.u.wlen(span[2]) - 1)
+                last = math.max(last, edge)
+                return edge
             end
         end
         if not previous then
@@ -194,13 +213,16 @@ function G:paint()
                     or a[3] ~= b[3]
                     or a[4] ~= b[4]
                 then
-                    include(a)
-                    include(b)
+                    local edge, oldEdge = include(a), include(b)
+                    -- Only previously occupied cells can leave stale text or colors.
+                    if not clear and oldEdge and (not edge or a[1] > b[1] or edge < oldEdge) then
+                        clear = not covered(row, b[1], oldEdge, self.u)
+                    end
                 end
             end
         end
         if last >= first then
-            -- Include overlapping backgrounds and whole wide characters before clearing.
+            -- Include overlapping backgrounds and whole wide characters before repainting.
             local changed
             repeat
                 local left, right = first, last
@@ -213,8 +235,10 @@ function G:paint()
                 end
                 changed = left ~= first or right ~= last
             until not changed
-            colors(ink.text, ink.bg)
-            self.gpu.set(first, y, string.rep(' ', last - first + 1))
+            if clear then
+                colors(ink.text, ink.bg)
+                self.gpu.set(first, y, string.rep(' ', last - first + 1))
+            end
             for _, s in ipairs(row) do
                 if s[2] ~= '' and s[1] <= last and s[1] + self.u.wlen(s[2]) > first then
                     colors(s[3], s[4])

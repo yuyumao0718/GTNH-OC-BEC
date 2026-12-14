@@ -142,25 +142,44 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     ui:runtime(e, r)
     assert(#writes == 0 and settingsCalls == 0, 'unchanged frame must make zero GPU calls')
     assert(ui:runtimeEvent('screen_resized') == 'redraw' and settingsCalls == 1)
-    for _, n in pairs(e.observations[a.address]) do
-        n.progress = n.progress + 1000
-    end
-    ui:runtime(e, r)
-    if size[1] >= 120 then
-        for _, write in ipairs(writes) do
-            assert(
-                write[1] > size[1] - 49,
-                'node progress repainted the inventory panel or its border'
-            )
-        end
-    end
     local function compareFull()
         local incremental = U.copy(pixels)
         ui.cache = {}
         ui:runtime(e, r)
         assert(U.equal(incremental, pixels), 'partial repaint differs from a full redraw')
     end
-    compareFull()
+    local function advanceProgress(step, maxWrites, maxCalls)
+        writes, settingsCalls = {}, 0
+        for _, n in pairs(e.observations[a.address]) do
+            n.progress = n.progress + step
+        end
+        ui:runtime(e, r)
+        if maxWrites then
+            assert(
+                #writes <= maxWrites and #writes + settingsCalls <= maxCalls,
+                string.format(
+                    'progress update used %d writes and %d settings calls',
+                    #writes,
+                    settingsCalls
+                )
+            )
+        end
+        for _, write in ipairs(writes) do
+            assert(not write[3]:match('^ +$'), 'progress update cleared a covered span')
+            if size[1] >= 120 then
+                assert(
+                    write[1] > size[1] - 49,
+                    'node progress repainted the inventory panel or its border'
+                )
+            end
+        end
+        compareFull()
+    end
+    if size[1] == 160 then
+        advanceProgress(100, 16, 30) -- Only the 16 percentages change.
+        advanceProgress(4000, 48, 83) -- All 16 bars also grow.
+    end
+    advanceProgress(1000)
     e.s.patterns.demo.pattern.label = '短名'
     e.observations[a.address][1].progress = 1
     e.provided[a.address] = nil
@@ -289,6 +308,29 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     ui.cache = {}
     sample(true)
     assert(U.equal(incremental, pixels))
+
+    -- Replace a wide character across two spans in reverse order, then leave a one-cell gap.
+    ui:begin('中文')
+    ui:put(2, 5, '甲乙丙')
+    ui:paint()
+    local function split(left)
+        ui:begin('中文')
+        ui:put(5, 5, '右B')
+        ui:put(2, 5, left, 3)
+        ui:paint()
+    end
+    writes = {}
+    split('左A')
+    assert(#writes == 2, 'adjacent spans cover all six cells without a clear')
+    incremental = U.copy(pixels)
+    ui.cache = {}
+    split('左A')
+    assert(U.equal(incremental, pixels), 'split spans differ from a full redraw')
+    split('左字') -- Clipping drops the second wide character and exposes the old A.
+    incremental = U.copy(pixels)
+    ui.cache = {}
+    split('左字')
+    assert(U.equal(incremental, pixels), 'clipped text left a stale cell between spans')
 end
 print(
     '  PASS progress, admission and completion states; full capacity instructions and partial redraws at three resolutions'

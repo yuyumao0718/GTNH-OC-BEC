@@ -140,6 +140,7 @@ local ok, err = xpcall(function()
         local state = store.read('multi.state') or {}
         engine = Core.new(cfg, state, {
             proxy = component.proxy,
+            methods = component.methods,
             time = computer.uptime,
             startup = progress,
             save = function(s)

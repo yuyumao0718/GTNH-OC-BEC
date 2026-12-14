@@ -360,8 +360,11 @@ function E:remaining(s, visit)
     for _, w in ipairs(b.workers) do
         local cached = self:worker(w)
         if not cached.done and not cached.full then
-            local consumed = self.io.proxy(w.address).getConsumedCondensate()
-            -- Completion can clear the recipe during the callback.
+            if visit then
+                visit()
+            end
+            -- A suspended scan may resume after this worker finished.
+            local consumed = not cached.done and self.io.proxy(w.address).getConsumedCondensate()
             if consumed then
                 local full = true
                 for k, v in pairs(unit) do
@@ -371,9 +374,6 @@ function E:remaining(s, visit)
                     full = full and left == 0
                 end
                 cached.full = full
-            end
-            if visit then
-                visit()
             end
         end
     end
@@ -415,11 +415,12 @@ function E:resources(force)
             local reserved = {}
             local reads = 0
             local function visit()
-                reads = reads + 1
-                if reads == 4 then
+                -- Yield before the next read, never just to publish a finished scan.
+                if reads == 4 or (reads == 2 and self:pulse()) then
                     reads = 0
                     coroutine.yield(false)
                 end
+                reads = reads + 1
             end
             for i, a in ipairs(self.arrays) do
                 if not self.reserved then
@@ -1143,6 +1144,9 @@ function E:recover(a, s)
             running = running
                 or n.getWorkProgress() > 0
                 or self.U.total(n.getConsumedCondensate() or {}) > 0
+            if self:pulse() then
+                return true
+            end
         end
     end
     self:startup('接管节点任务', a, #a.nodes, #a.nodes)
@@ -1207,6 +1211,29 @@ function E:recover(a, s)
     end
 end
 
+-- Read both limits directly on first use. Older drivers without getParameters
+-- still initialize both limits as before.
+function E:parallel(w)
+    local maximum = self.maxParallel[w.address]
+    if maximum == w.count then
+        return false
+    end
+    local node = self.io.proxy(w.address)
+    local minimum = 1
+    if not maximum then
+        local params = node.getParameters and assert(node.getParameters()) or {}
+        minimum, maximum = params.minParallel, params.maxParallel
+    end
+    if minimum ~= 1 then
+        checkWrite(node.setMinParallel(1))
+    end
+    if maximum ~= w.count then
+        checkWrite(node.setMaxParallel(w.count))
+    end
+    self.maxParallel[w.address] = w.count
+    return minimum ~= 1 or maximum ~= w.count
+end
+
 function E:array(a)
     local s = self.s.arrays[a.address]
     local b = s.batch
@@ -1251,24 +1278,42 @@ function E:array(a)
                 pending[#pending + 1] = w
             end
         end
-        if #pending > 0 and not self.intakePrepared then
-            self.intakePrepared = true
-            local deadline = self.processing and self.io.time() + 0.15
+        if #pending > 0 and not self.intakeBusy then
             for index, w in ipairs(pending) do
-                if self.maxParallel[w.address] ~= w.count then
-                    local node = self.io.proxy(w.address)
-                    if not self.maxParallel[w.address] then
-                        node.setMinParallel(1)
+                if self:parallel(w) then
+                    if self.deferredParallel == nil then
+                        local methods = self.io.methods and self.io.methods(w.address)
+                        self.deferredParallel = methods and methods.setMaxParallel or false
                     end
-                    node.setMaxParallel(w.count)
-                    self.maxParallel[w.address] = w.count
+                    if self.deferredParallel then
+                        b.lastWrite = w
+                    else
+                        self.intakeBusy = true
+                    end
                     if self:pulse() then
                         return
                     end
-                    if deadline and index < #pending and self.io.time() >= deadline then
-                        return
+                    if self.intakeDeadline and self.io.time() >= self.intakeDeadline then
+                        self.intakeBusy = true
+                        if index < #pending then
+                            return
+                        end
                     end
                 end
+            end
+            -- Release drivers queue limit writes separately from enableWorking.
+            -- The last changed node confirms the ordered OC queue has caught up.
+            if b.lastWrite then
+                local node = self.io.proxy(b.lastWrite.address)
+                local params = node.getParameters and assert(node.getParameters())
+                    or {
+                        minParallel = node.getMinParallel(),
+                        maxParallel = node.getMaxParallel(),
+                    }
+                if params.maxParallel ~= b.lastWrite.count or params.minParallel ~= 1 then
+                    return
+                end
+                b.lastWrite = nil
             end
             for _, w in ipairs(pending) do
                 self.io.proxy(w.address).setWorkAllowed(true)
@@ -1320,11 +1365,10 @@ function E:array(a)
                 local cached = self:worker(w)
                 if not cached.done then
                     local n = self.io.proxy(w.address)
-                    local progress = n.hasWork() and n.getWorkProgress()
+                    -- Progress is also readable on idle nodes. Check for completion after reading it.
+                    local progress = n.getWorkProgress()
                     if progress and n.hasWork() then
                         local tier = self.N.requested(meta.steps, progress)
-                        workers[#workers + 1] =
-                            { progress = progress, tier = tier, address = w.address }
                         views[index] = {
                             address = w.address,
                             progress = progress,
@@ -1332,6 +1376,7 @@ function E:array(a)
                             parallel = w.count,
                             length = meta.steps[#meta.steps].finish,
                         }
+                        workers[#workers + 1] = views[index]
                     else
                         cached.done = true
                     end
@@ -1406,7 +1451,7 @@ end
 
 function E:arrayTick(a)
     local s = self.s.arrays[a.address]
-    local processing = s.batch and s.batch.phase == 'run'
+    local phase = s.batch and s.batch.phase
     if not self.errors[a.address] then
         local ok, err = pcall(self.array, self, a)
         if not ok then
@@ -1421,7 +1466,7 @@ function E:arrayTick(a)
             end
         end
     end
-    if processing or s.bee then
+    if phase == 'run' or phase == 'admit' or s.bee then
         return self:pulse()
     end
 end
@@ -1471,8 +1516,8 @@ function E:tick()
             end
         end
         for _, a in ipairs(self.arrays) do
-            if not self.idleArrays[a.address] then
-                self:recover(a, self.s.arrays[a.address])
+            if not self.idleArrays[a.address] and self:recover(a, self.s.arrays[a.address]) then
+                return
             end
         end
         self.idleArrays = nil
@@ -1500,9 +1545,8 @@ function E:tick()
     if not self.errors[self.cfg.channels[1].id] then
         self:schedule()
     end
-    self.intakePrepared = false
     self.processing = false
-    -- Service existing work before preparing the next whole array for intake.
+    -- Service active arrays first. Arrays needing no parameter writes can open in the same pass.
     for _, a in ipairs(self.arrays) do
         local b = self.s.arrays[a.address].batch
         if (not b or b.phase ~= 'admit' and b.phase ~= 'wait') and self:arrayTick(a) then
@@ -1515,6 +1559,8 @@ function E:tick()
     if self:prepareArrays() then
         return
     end
+    self.intakeBusy = false
+    self.intakeDeadline = self.processing and self.io.time() + 0.15
     for _, a in ipairs(self.arrays) do
         local b = self.s.arrays[a.address].batch
         if b and b.phase == 'admit' and self:arrayTick(a) then
