@@ -357,16 +357,17 @@ local phases = {
     run = '加工',
     ['return'] = '加工完成',
 }
+local externalControl = '蜂群由外部控制'
 
 local function phase(e, b, s)
     if b.intakeCheck then
         local i = b.intakeCheck.first
         return i and '节点 #' .. i .. ' 取料异常' or '已取料，等待整单确认'
     end
-    if s and s.bee then
+    if not e.cfg.externalBees and s and s.bee then
         return (s.bee.loading and '装载 T' or '回收 T') .. s.bee.tier .. ' 蜂群'
     end
-    if s and s.request then
+    if not e.cfg.externalBees and s and s.request then
         return '等待 T' .. s.request.tier .. ' 蜂群'
     end
     if b.phase == 'wait' and not b.granted then
@@ -492,6 +493,7 @@ function G:runtime(e, refill)
         2,
         2,
         warning
+            or e.stopping and e.cfg.externalBees and '正在完成已接订单，可按 Ctrl+C 立即暂停'
             or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
             or e.ready and ''
             or '等待约束场完成当前周期',
@@ -721,6 +723,10 @@ function G:runtime(e, refill)
                     w - 3,
                     ink.amber
                 )
+            elseif e.cfg.externalBees then
+                if not wide and not self.nodeOnly and lines == 1 and not e.errors[row.address] then
+                    self:put(2, h - 3, externalControl, w - 3, ink.dim)
+                end
             elseif not e.errors[row.address] and lines == 1 then
                 local leases = {}
                 for tier = 1, 10 do
@@ -802,7 +808,8 @@ function G:arrayPanel(e, x, top, width, bottom)
     self:put(x, top, self:recordName(e.cfg, 'arrays', a), width - 20, ink.cyan)
     self:button('array-', x + width - 18, top, '上一台')
     self:button('array+', x + width - 8, top, '下一台')
-    local tier = (e.provided or {})[a.address]
+    local external = e.cfg.externalBees
+    local tier = not external and (e.provided or {})[a.address]
     local product = b
         and (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
     self:put(
@@ -817,7 +824,11 @@ function G:arrayPanel(e, x, top, width, bottom)
         e.errors[a.address] and '已暂停 / 暂停前进度'
             or (b and phase(e, b, s) or e.status[a.address] or '空闲')
                 .. '  |  '
-                .. (tier and '蜂群 T' .. tier or '未装载蜂群'),
+                .. (
+                    external and externalControl
+                    or tier and '蜂群 T' .. tier
+                    or '未装载蜂群'
+                ),
         width,
         e.errors[a.address] and ink.red
             or b and b.intakeCheck and b.intakeCheck.first and ink.amber
@@ -851,6 +862,7 @@ function G:arrayPanel(e, x, top, width, bottom)
                 width
             )
             local status = e.errors[a.address] and '已暂停'
+                or external and '加工'
                 or not tier and '等蜂群'
                 or n.tier and n.tier > tier and '等T' .. n.tier
                 or '加工'

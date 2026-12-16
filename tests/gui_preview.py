@@ -88,6 +88,9 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
         canvas.save(out / f'runtime-{name}-{width}.png')
         if width == 160 and name == 'progress':
             canvas.save(root / 'wiki' / 'runtime-progress.png')
+            lua.execute("fixture.engine.cfg.externalBees=true; ui:runtime(fixture.engine,fixture.refill)")
+            canvas.save(root / 'wiki' / 'external-progress.png')
+            lua.execute("fixture.engine.cfg.externalBees=false")
     lua.execute('ui.arrayIndex=1')
     lua.execute('''
       local make=assert(loadfile(ROOT..'tests/simplified.lua'))('fixture')
@@ -210,6 +213,8 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
         'fluid': "editor:act('tab:1'); pick('fluids')",
         'fluid-edit': "editor:act('tab:1'); pick('fluids'); editor:act('fluid:1:high')",
         'devices': "editor:act('tab:2')",
+        'external-bees': "editor:act('tab:2'); editor:act('bees:external')",
+        'external-arrays': "editor:act('tab:2'); editor:act('bees:external'); editor:act('tab:3')",
         'arrays': "editor:act('tab:3')",
         'arrays-edit': "editor:act('tab:3'); local found=false; for i,f in ipairs(editor:form()) do if f.label=='算力奇点等待阈值（秒）' then editor.offset=i; editor:activate(f); found=true; break end end; assert(found)",
         'channel': "editor:act('tab:4')",

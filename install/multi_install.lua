@@ -158,7 +158,7 @@ local ok, err = xpcall(function()
         }, modules)
         if command == 'check' then
             engine:check()
-            if not engine:scanBees() then
+            if not cfg.externalBees and not engine:scanBees() then
                 print(
                     '检查尚未完成：蜂群元件仍在 ME-IO 端口中，归位后可再次检查。'
                 )
@@ -315,9 +315,22 @@ end
 local function idField()
     return field('id', '名称 / ID', 'text', '')
 end
+
+local function arrayFields(...)
+    return {
+        dev('address', '观测阵列', 'assembler'),
+        field('enabled', '启用', 'boolean', true),
+        dev('diode', '麦克斯韦门', 'bec_diode'),
+        list('nodes', '关联的传送节点', { dev('address', '节点', 'bec_io_node') }),
+        ...,
+    }
+end
+
+local externalArrayFields = arrayFields()
 C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
+    field('externalBees', '蜂群切换方式', 'boolean', false),
     num('singularityWait', '算力奇点等待阈值（秒）', 300, 1),
     num('intakeTimeout', '取料超时定位（秒，0 关闭）', 10),
     list('inventories', '元件容器连接', {
@@ -344,19 +357,19 @@ C.schema = {
             num('slot', '末影箱槽位（1–27）', 1, 1, 27),
         }),
     }),
-    list('arrays', '观测阵列', {
-        dev('address', '观测阵列', 'assembler'),
-        field('enabled', '启用', 'boolean', true),
-        dev('diode', '麦克斯韦门', 'bec_diode'),
-        list('nodes', '关联的传送节点', { dev('address', '节点', 'bec_io_node') }),
-        ref('beePool', '使用的蜂群池', 'beePools'),
-        ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
-        ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
-        list('beeBoxes', '蜂群箱连接', {
-            num('box', '箱子编号', 1, 1),
-            ref('inventory', '蜂群箱连接', 'inventories'),
-        }),
-    }),
+    list(
+        'arrays',
+        '观测阵列',
+        arrayFields(
+            ref('beePool', '使用的蜂群池', 'beePools'),
+            ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
+            ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
+            list('beeBoxes', '蜂群箱连接', {
+                num('box', '箱子编号', 1, 1),
+                ref('inventory', '蜂群箱连接', 'inventories'),
+            })
+        )
+    ),
     list('generators', '纠缠装置', {
         dev('address', '纠缠装置', 'generator'),
         ref('feed', '预缓存设备', 'feeds'),
@@ -454,7 +467,7 @@ function C.scan(component, cfg)
             if not saved[d.address] then
                 local x = C.newRecord(fields)
                 x.address = d.address
-                if #cfg.beePools == 1 then
+                if not cfg.externalBees and #cfg.beePools == 1 then
                     x.beePool = cfg.beePools[1].id
                 end
                 cfg.arrays[#cfg.arrays + 1] = x
@@ -563,6 +576,9 @@ function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
     end
+    local function childFields(f)
+        return cfg.externalBees and f.key == 'arrays' and externalArrayFields or f.fields
+    end
     local function basic(fields, value, path)
         for _, f in ipairs(fields) do
             local v = value[f.key]
@@ -570,7 +586,7 @@ function C.validate(cfg, component, U, progress)
             if f.kind == 'list' then
                 assert(type(v) == 'table', p .. '必须是列表')
                 for i, x in ipairs(v) do
-                    basic(f.fields, x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
+                    basic(childFields(f), x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
                 end
             elseif f.kind == 'number' then
                 assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
@@ -588,7 +604,8 @@ function C.validate(cfg, component, U, progress)
     local kinds = {}
     checked.arrays = C.connectedArrays(cfg, component, kinds)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
-    local inventoryIds, poolIds = C.bindingIds(checked.arrays, cfg.feeds)
+    local managed = cfg.externalBees and {} or checked.arrays
+    local inventoryIds, poolIds = C.bindingIds(managed, cfg.feeds)
     local function referenced(list, ids)
         local result = {}
         for _, value in ipairs(list) do
@@ -599,7 +616,7 @@ function C.validate(cfg, component, U, progress)
         return result
     end
     checked.inventories = referenced(cfg.inventories, inventoryIds)
-    checked.beePools = referenced(cfg.beePools, poolIds)
+    checked.beePools = cfg.externalBees and {} or referenced(cfg.beePools, poolIds)
     basic(C.schema, checked, '')
     assert(#cfg.channels == 1, '请配置唯一的公共原料子网')
     local inv, feeds = U.index(checked.inventories), U.index(cfg.feeds)
@@ -663,6 +680,8 @@ function C.validate(cfg, component, U, progress)
             assert(not nodes[n.address], '节点重复分配：' .. n.address)
             nodes[n.address] = true
         end
+    end
+    for _, a in ipairs(managed) do
         local pool = assert(pools[a.beePool], '请选择使用的蜂群池：' .. a.address)
         local boxes = {}
         port(a.loadPort)
@@ -746,7 +765,7 @@ function C.validate(cfg, component, U, progress)
             for _, f in ipairs(fields) do
                 if f.kind == 'list' then
                     for _, x in ipairs(value[f.key]) do
-                        visit(f.fields, x)
+                        visit(childFields(f), x)
                     end
                 elseif f.source and f.source:sub(1, 7) == 'device:' then
                     local a = value[f.key]
@@ -824,8 +843,6 @@ function E.new(cfg, state, io, modules)
         errors = {},
         observations = {},
         provided = {},
-        beeNodes = {},
-        beeProbes = {},
         prepareIndex = 1,
         held = {},
         nodeCache = {},
@@ -835,11 +852,8 @@ function E.new(cfg, state, io, modules)
         filterNames = {},
         filterSlots = {},
         collectAt = {},
-        poolSupport = {},
         supported = {},
         bands = {},
-        cells = {},
-        boxes = {},
     }, E)
     local learned = {}
     for key, meta in pairs(state.patterns or {}) do
@@ -851,7 +865,6 @@ function E.new(cfg, state, io, modules)
         state[key] = nil
     end
     state.patterns, state.arrays, state.queue, state.nextId = learned, {}, {}, 1
-    self.charge, self.effective = {}, {}
     self.save = function()
         if not self.learnedDirty then
             return
@@ -867,7 +880,6 @@ function E.new(cfg, state, io, modules)
         self.saveFailed, self.learnedDirty = nil, nil
     end
     self.log = modules.Log.new(cfg, io.proxy, self.U)
-    self.pools = self.U.index(cfg.beePools)
     for _, b in ipairs(cfg.bands) do
         for _, m in ipairs(self.M) do
             if m.source == b.material then
@@ -875,18 +887,27 @@ function E.new(cfg, state, io, modules)
             end
         end
     end
-    for _, pool in ipairs(cfg.beePools) do
-        local cells = {}
-        for _, c in ipairs(pool.cells) do
-            cells[c.tier] = cells[c.tier] or c
+    if not cfg.externalBees then
+        self.beeNodes, self.beeProbes = {}, {}
+        self.charge, self.effective = {}, {}
+        self.cells, self.boxes, self.poolSupport = {}, {}, {}
+        self.pools = self.U.index(cfg.beePools)
+        for _, pool in ipairs(cfg.beePools) do
+            local cells = {}
+            for _, c in ipairs(pool.cells) do
+                cells[c.tier] = cells[c.tier] or c
+            end
+            self.cells[pool.id] = cells
         end
-        self.cells[pool.id] = cells
     end
     self.storage = io.proxy(cfg.storage)
     for _, a in ipairs(cfg.arrays) do
         if a.enabled then
             self.arrays[#self.arrays + 1] = a
-            self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
+            state.arrays[a.address] = { done = 0 }
+            if not cfg.externalBees then
+                self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
+            end
         end
     end
     self.byAddress = self.U.index(self.arrays, 'address')
@@ -1054,11 +1075,13 @@ function E:check()
         self:startup('检查观测阵列', a, i - 1, #self.arrays)
         local d = self.io.proxy(a.diode)
         assert(d.hasWork() and d.isWorkAllowed(), '请先启动麦克斯韦门：' .. a.address)
-        for _, id in ipairs({ a.loadPort, a.unloadPort }) do
-            assert(
-                self.log:size(id) == 12,
-                '蜂群 ME-IO 端口选择有误，请检查转运器和端口方向：' .. id
-            )
+        if not self.cfg.externalBees then
+            for _, id in ipairs({ a.loadPort, a.unloadPort }) do
+                assert(
+                    self.log:size(id) == 12,
+                    '蜂群 ME-IO 端口选择有误，请检查转运器和端口方向：' .. id
+                )
+            end
         end
     end
     self:startup('检查约束场', '检查运行状态与凝聚物库存')
@@ -1088,7 +1111,9 @@ function E:start(previousCfg)
     end
     self:pause(true)
     self:check()
-    self:scanBees()
+    if not self.cfg.externalBees then
+        self:scanBees()
+    end
     if self.storage.getFieldStrength() ~= self.cfg.fieldLimit then
         self.storage.setFieldStrength(self.cfg.fieldLimit)
     end
@@ -1285,7 +1310,7 @@ function E:beeCells(a)
 end
 
 function E:poolSupports(a, meta)
-    if not meta.steps then
+    if self.cfg.externalBees or not meta.steps then
         return true
     end
     local checked = self.poolSupport[meta]
@@ -1359,8 +1384,7 @@ function E:scanBees()
     local pending, holes, empty = {}, {}, {}
     for i, a in ipairs(self.arrays) do
         self:startup('读取阵列蜂群', a, i - 1, #self.arrays)
-        local s = { done = 0 }
-        self.s.arrays[a.address] = s
+        local s = self.s.arrays[a.address]
         if not self.charge[a.beePool] then
             local charge, missing, sets = {}, {}, {}
             self.charge[a.beePool], holes[a.beePool], empty[a.beePool] = charge, missing, sets
@@ -1808,8 +1832,10 @@ function E:filters(a, unit)
 end
 
 function E:support(a, meta)
+    -- With external control, only the global condensate settings matter.
+    local group = self.cfg.externalBees or a.beePool
     local checked = self.supported[meta]
-    if checked and checked[a.beePool] then
+    if checked and checked[group] then
         return
     end
     for name in pairs(meta.unit) do
@@ -1820,7 +1846,7 @@ function E:support(a, meta)
     end
     assert(self:poolSupports(a, meta), '蜂群池中没有适用于该配方的蜂群')
     checked = checked or {}
-    checked[a.beePool] = true
+    checked[group] = true
     self.supported[meta] = checked
 end
 
@@ -2035,6 +2061,7 @@ end
 function E:array(a)
     local s = self.s.arrays[a.address]
     local b = s.batch
+    local external = self.cfg.externalBees
     if not b or b.phase ~= 'run' then
         self.observations[a.address] = nil
     end
@@ -2128,21 +2155,23 @@ function E:array(a)
     elseif b.phase == 'wait' then
         self:support(a, meta)
         if not self:grant(b) then
-            if self:pulse() then
-                return
+            if not self:pulse() and not external then
+                self:bees(a, s, nil)
             end
-            self:bees(a, s, nil)
             return
         end
         self:filters(a, meta.unit)
-        s.reuse = nil
-        local tier = self.N.tier(meta.steps[1].tier, self:beeCells(a))
-        if self:bees(a, s, tier) then
-            b.phase = 'run'
-            b.started = true
-            self.io.proxy(a.address).setWorkAllowed(true)
-            self.held[a.address] = nil
+        if not external then
+            s.reuse = nil
+            local tier = self.N.tier(meta.steps[1].tier, self:beeCells(a))
+            if not self:bees(a, s, tier) then
+                return
+            end
         end
+        b.phase = 'run'
+        b.started = true
+        self.io.proxy(a.address).setWorkAllowed(true)
+        self.held[a.address] = nil
     elseif b.phase == 'run' then
         if s.bee then
             local loading = s.bee.loading and s.bee.tier or nil
@@ -2157,7 +2186,7 @@ function E:array(a)
         if now and (not b.nextScan or now >= b.nextScan) then
             b.scanTier = self.provided[a.address]
             b.nextScan = now + 0.25
-            local workers = {}
+            local workers = not external and {}
             local views = {}
             for index, w in ipairs(b.workers) do
                 local cached = self:worker(w)
@@ -2174,15 +2203,18 @@ function E:array(a)
                             parallel = w.count,
                             length = meta.steps[#meta.steps].finish,
                         }
-                        workers[#workers + 1] = views[index]
+                        if workers then
+                            workers[#workers + 1] = views[index]
+                        end
                     else
                         cached.done = true
                     end
                 end
             end
             self.observations[a.address] = views
-            complete = #workers == 0
-            local ref = self.N.choose(workers, b.reference, meta.steps[#meta.steps].finish)
+            complete = not next(views)
+            local ref = workers
+                and self.N.choose(workers, b.reference, meta.steps[#meta.steps].finish)
             if ref then
                 b.reference = ref.progress
                 b.targetTier = self.N.tier(ref.tier, self:beeCells(a))
@@ -2198,18 +2230,23 @@ function E:array(a)
             self.resourcesAt = nil
             return
         end
-        if b.targetTier and self:bees(a, s, b.targetTier) and self.held[a.address] then
+        -- Recovered batches are held until their filters can be restored.
+        if
+            (external or b.targetTier and self:bees(a, s, b.targetTier)) and self.held[a.address]
+        then
             self:filters(a, meta.unit)
             self.io.proxy(a.address).setWorkAllowed(true)
             self.held[a.address] = nil
         end
     elseif b.phase == 'return' then
-        if self.stopping or s.bee or self:beeWaiting(a, s) then
-            if not self:bees(a, s, nil) then
-                return
+        if not external then
+            if self.stopping or s.bee or self:beeWaiting(a, s) then
+                if not self:bees(a, s, nil) then
+                    return
+                end
+            else
+                s.reuse = s.lease and true or nil
             end
-        else
-            s.reuse = s.lease and true or nil
         end
         s.done = s.done + b.count
         s.batch = nil
@@ -2239,7 +2276,10 @@ function E:drain()
         return false
     end
     for _, a in ipairs(self.arrays) do
-        if not self:hold(a) or not self:bees(a, self.s.arrays[a.address], nil) then
+        if
+            not self:hold(a)
+            or not self.cfg.externalBees and not self:bees(a, self.s.arrays[a.address], nil)
+        then
             return false
         end
         self:filters(a, {})
@@ -2434,7 +2474,7 @@ function F.new(ui, cfg, component, save)
     end
     self:scanDevices()
     self.fluidRows = {}
-    if #cfg.beePools == 1 then
+    if not cfg.externalBees and #cfg.beePools == 1 then
         for _, a in ipairs(cfg.arrays) do
             if a.beePool == '' then
                 a.beePool = cfg.beePools[1].id
@@ -2607,8 +2647,14 @@ end
 
 function F:at(transposer, side)
     if transposer ~= '' then
+        -- A former bee connection can now share this address. Keep its saved binding separate.
+        local feedIds = self.cfg.externalBees and self.ui.C.bindingIds({}, self.cfg.feeds)
         for _, inv in ipairs(self.cfg.inventories) do
-            if inv.transposer == transposer and inv.side == side then
+            if
+                inv.transposer == transposer
+                and inv.side == side
+                and (not feedIds or feedIds[inv.id])
+            then
                 return inv
             end
         end
@@ -2661,10 +2707,12 @@ function F:objects()
         add('fluids', self.fluidRows, '流体预缓存')
     elseif self.tab == 2 then
         add('field', self.cfg, '约束场')
-        for i, p in ipairs(self.cfg.beePools) do
-            add('pool', p, '蜂群池：' .. (p.name or tostring(i)))
-            for _, box in ipairs(self:boxes(p)) do
-                add('box', p, '  箱子：' .. box, box)
+        if not self.cfg.externalBees then
+            for i, p in ipairs(self.cfg.beePools) do
+                add('pool', p, '蜂群池：' .. (p.name or tostring(i)))
+                for _, box in ipairs(self:boxes(p)) do
+                    add('box', p, '  箱子：' .. box, box)
+                end
             end
         end
     elseif self.tab == 3 then
@@ -2754,6 +2802,7 @@ function F:form(fluidIndex)
     if o.kind == 'field' then
         field('约束场设备', x, 'storage', 'choice', 'device:bec_storage')
         field('约束场强度 L', x, 'fieldLimit', 'number', nil, 1)
+        add({ kind = 'beeMode', label = self.schema.externalBees.label })
     elseif o.kind == 'fluids' then
         title(self.ui.M.name(x.material))
         virtual(fluidLabels.enabled, 'boolean', function()
@@ -2856,6 +2905,9 @@ function F:form(fluidIndex)
             0,
             2147483647
         )
+        if self.cfg.externalBees then
+            return rows
+        end
         title('蜂群装载配置')
         field('使用的蜂群池', x, 'beePool', 'choice', 'beePools')
         local pool = find(self.cfg.beePools, 'id', x.beePool)
@@ -3298,6 +3350,12 @@ function F:act(action, button)
         self.popup = nil
     elseif action:match('^field:') then
         self:activate(self:form()[tonumber(action:sub(7))], button)
+    elseif action == 'bees:oc' or action == 'bees:external' then
+        local external = action == 'bees:external'
+        if self.cfg.externalBees ~= external then
+            self.cfg.externalBees = external
+            self:changed()
+        end
     elseif action:match('^fluid:') then
         local index, key = action:match('^fluid:(%d+):(%w+)$')
         self.fluidIndex, self.fluidKey = tonumber(index), key
@@ -3355,7 +3413,7 @@ function F:act(action, button)
         end
         self.message = '设备列表已刷新'
     elseif action == 'add' then
-        if self.tab == 2 then
+        if self.tab == 2 and not self.cfg.externalBees then
             self:record('beePools')
             self:changed()
         end
@@ -3875,7 +3933,7 @@ function F:draw()
     ui:put(2, h - 6, '对象 ' .. self.pos .. '/' .. #list, left, ink.dim)
     ui:control('up', 2, h - 5, '上一个')
     ui:control('down', 12, h - 5, '下一个', false, left - 10)
-    if self.tab == 2 then
+    if self.tab == 2 and not self.cfg.externalBees then
         ui:control('add', 2, h - 4, '新增蜂群池', false, left)
     elseif self.tab == 4 then
         ui:control('clear-recipes', 2, h - 4, '清除配方记录', false, left)
@@ -3925,8 +3983,10 @@ function F:draw()
     else
         local rows = self:form()
         self.offset = math.max(1, math.min(self.offset, math.max(1, #rows)))
+        local hasSide = false
         for i = self.offset, math.min(#rows, self.offset + self.perPage - 1) do
             local f = rows[i]
+            hasSide = hasSide or f.kind == 'side'
             local y = 6 + (i - self.offset) * stride
             if f.kind == 'heading' then
                 local label = ui:clip(' ' .. f.label .. ' ', width - 2)
@@ -3942,15 +4002,22 @@ function F:draw()
             else
                 local labelWidth = stride == 1 and math.floor(width / 2) or width
                 ui:put(x, y, f.label, labelWidth, ink.text)
-                local editing = self.edit and self.edit.field.index == i
-                ui:control(
-                    'field:' .. i,
-                    stride == 1 and x + labelWidth or x,
-                    stride == 1 and y or y + 1,
-                    editing and self.edit.text .. '_' or self:value(f),
-                    editing,
-                    stride == 1 and width - labelWidth or width
-                )
+                local vx = stride == 1 and x + labelWidth or x
+                local vy = stride == 1 and y or y + 1
+                if f.kind == 'beeMode' then
+                    ui:button('bees:oc', vx, vy, 'OC 控制', not self.cfg.externalBees)
+                    ui:button('bees:external', vx + 11, vy, '外部控制', self.cfg.externalBees)
+                else
+                    local editing = self.edit and self.edit.field.index == i
+                    ui:control(
+                        'field:' .. i,
+                        vx,
+                        vy,
+                        editing and self.edit.text .. '_' or self:value(f),
+                        editing,
+                        stride == 1 and width - labelWidth or width
+                    )
+                end
             end
         end
         if #rows == 0 then
@@ -3962,11 +4029,11 @@ function F:draw()
             ui:control('confirm-edit', x, b.status, '确认')
             ui:control('cancel-edit', x + 10, b.status, '取消')
             ui:put(x + 20, b.status, '回车确认', width - 20, ink.dim)
-        else
+        elseif hasSide then
             ui:put(
                 x,
                 b.status,
-                '方向：左键下一项，右键上一项；首尾循环',
+                '方向可循环选择，左键下一项，右键上一项',
                 width,
                 ink.dim
             )
@@ -4363,16 +4430,17 @@ local phases = {
     run = '加工',
     ['return'] = '加工完成',
 }
+local externalControl = '蜂群由外部控制'
 
 local function phase(e, b, s)
     if b.intakeCheck then
         local i = b.intakeCheck.first
         return i and '节点 #' .. i .. ' 取料异常' or '已取料，等待整单确认'
     end
-    if s and s.bee then
+    if not e.cfg.externalBees and s and s.bee then
         return (s.bee.loading and '装载 T' or '回收 T') .. s.bee.tier .. ' 蜂群'
     end
-    if s and s.request then
+    if not e.cfg.externalBees and s and s.request then
         return '等待 T' .. s.request.tier .. ' 蜂群'
     end
     if b.phase == 'wait' and not b.granted then
@@ -4498,6 +4566,7 @@ function G:runtime(e, refill)
         2,
         2,
         warning
+            or e.stopping and e.cfg.externalBees and '正在完成已接订单，可按 Ctrl+C 立即暂停'
             or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
             or e.ready and ''
             or '等待约束场完成当前周期',
@@ -4727,6 +4796,10 @@ function G:runtime(e, refill)
                     w - 3,
                     ink.amber
                 )
+            elseif e.cfg.externalBees then
+                if not wide and not self.nodeOnly and lines == 1 and not e.errors[row.address] then
+                    self:put(2, h - 3, externalControl, w - 3, ink.dim)
+                end
             elseif not e.errors[row.address] and lines == 1 then
                 local leases = {}
                 for tier = 1, 10 do
@@ -4808,7 +4881,8 @@ function G:arrayPanel(e, x, top, width, bottom)
     self:put(x, top, self:recordName(e.cfg, 'arrays', a), width - 20, ink.cyan)
     self:button('array-', x + width - 18, top, '上一台')
     self:button('array+', x + width - 8, top, '下一台')
-    local tier = (e.provided or {})[a.address]
+    local external = e.cfg.externalBees
+    local tier = not external and (e.provided or {})[a.address]
     local product = b
         and (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
     self:put(
@@ -4823,7 +4897,11 @@ function G:arrayPanel(e, x, top, width, bottom)
         e.errors[a.address] and '已暂停 / 暂停前进度'
             or (b and phase(e, b, s) or e.status[a.address] or '空闲')
                 .. '  |  '
-                .. (tier and '蜂群 T' .. tier or '未装载蜂群'),
+                .. (
+                    external and externalControl
+                    or tier and '蜂群 T' .. tier
+                    or '未装载蜂群'
+                ),
         width,
         e.errors[a.address] and ink.red
             or b and b.intakeCheck and b.intakeCheck.first and ink.amber
@@ -4857,6 +4935,7 @@ function G:arrayPanel(e, x, top, width, bottom)
                 width
             )
             local status = e.errors[a.address] and '已暂停'
+                or external and '加工'
                 or not tier and '等蜂群'
                 or n.tier and n.tier > tier and '等T' .. n.tier
                 or '加工'
@@ -5366,8 +5445,12 @@ function R.check(cfg, old, U, proxy)
         )
     end
     local arrays = U.index(cfg.arrays, 'address')
-    local oldInv, newInv = U.index(old.inventories), U.index(cfg.inventories)
-    local oldPools, newPools = U.index(old.beePools), U.index(cfg.beePools)
+    local checkBees = not cfg.externalBees and not old.externalBees
+    local oldInv, newInv, oldPools, newPools
+    if checkBees then
+        oldInv, newInv = U.index(old.inventories), U.index(cfg.inventories)
+        oldPools, newPools = U.index(old.beePools), U.index(cfg.beePools)
+    end
     local function sameContainer(oldId, newId)
         local from, to = oldInv[oldId], newInv[newId]
         return from and to and from.transposer == to.transposer and from.side == to.side
@@ -5411,7 +5494,7 @@ function R.check(cfg, old, U, proxy)
     end
     for _, a in ipairs(old.arrays or {}) do
         local nextArray = arrays[a.address]
-        local routeChanged = a.enabled and not keepsBeeRoute(a, nextArray)
+        local routeChanged = checkBees and a.enabled and not keepsBeeRoute(a, nextArray)
         if routeChanged then
             local tip = '请先按 Q 等待蜂群归位，再修改阵列的蜂群连接：'
                 .. a.address

@@ -53,7 +53,7 @@ function F.new(ui, cfg, component, save)
     end
     self:scanDevices()
     self.fluidRows = {}
-    if #cfg.beePools == 1 then
+    if not cfg.externalBees and #cfg.beePools == 1 then
         for _, a in ipairs(cfg.arrays) do
             if a.beePool == '' then
                 a.beePool = cfg.beePools[1].id
@@ -226,8 +226,14 @@ end
 
 function F:at(transposer, side)
     if transposer ~= '' then
+        -- A former bee connection can now share this address. Keep its saved binding separate.
+        local feedIds = self.cfg.externalBees and self.ui.C.bindingIds({}, self.cfg.feeds)
         for _, inv in ipairs(self.cfg.inventories) do
-            if inv.transposer == transposer and inv.side == side then
+            if
+                inv.transposer == transposer
+                and inv.side == side
+                and (not feedIds or feedIds[inv.id])
+            then
                 return inv
             end
         end
@@ -280,10 +286,12 @@ function F:objects()
         add('fluids', self.fluidRows, '流体预缓存')
     elseif self.tab == 2 then
         add('field', self.cfg, '约束场')
-        for i, p in ipairs(self.cfg.beePools) do
-            add('pool', p, '蜂群池：' .. (p.name or tostring(i)))
-            for _, box in ipairs(self:boxes(p)) do
-                add('box', p, '  箱子：' .. box, box)
+        if not self.cfg.externalBees then
+            for i, p in ipairs(self.cfg.beePools) do
+                add('pool', p, '蜂群池：' .. (p.name or tostring(i)))
+                for _, box in ipairs(self:boxes(p)) do
+                    add('box', p, '  箱子：' .. box, box)
+                end
             end
         end
     elseif self.tab == 3 then
@@ -373,6 +381,7 @@ function F:form(fluidIndex)
     if o.kind == 'field' then
         field('约束场设备', x, 'storage', 'choice', 'device:bec_storage')
         field('约束场强度 L', x, 'fieldLimit', 'number', nil, 1)
+        add({ kind = 'beeMode', label = self.schema.externalBees.label })
     elseif o.kind == 'fluids' then
         title(self.ui.M.name(x.material))
         virtual(fluidLabels.enabled, 'boolean', function()
@@ -475,6 +484,9 @@ function F:form(fluidIndex)
             0,
             2147483647
         )
+        if self.cfg.externalBees then
+            return rows
+        end
         title('蜂群装载配置')
         field('使用的蜂群池', x, 'beePool', 'choice', 'beePools')
         local pool = find(self.cfg.beePools, 'id', x.beePool)
@@ -917,6 +929,12 @@ function F:act(action, button)
         self.popup = nil
     elseif action:match('^field:') then
         self:activate(self:form()[tonumber(action:sub(7))], button)
+    elseif action == 'bees:oc' or action == 'bees:external' then
+        local external = action == 'bees:external'
+        if self.cfg.externalBees ~= external then
+            self.cfg.externalBees = external
+            self:changed()
+        end
     elseif action:match('^fluid:') then
         local index, key = action:match('^fluid:(%d+):(%w+)$')
         self.fluidIndex, self.fluidKey = tonumber(index), key
@@ -974,7 +992,7 @@ function F:act(action, button)
         end
         self.message = '设备列表已刷新'
     elseif action == 'add' then
-        if self.tab == 2 then
+        if self.tab == 2 and not self.cfg.externalBees then
             self:record('beePools')
             self:changed()
         end
@@ -1494,7 +1512,7 @@ function F:draw()
     ui:put(2, h - 6, '对象 ' .. self.pos .. '/' .. #list, left, ink.dim)
     ui:control('up', 2, h - 5, '上一个')
     ui:control('down', 12, h - 5, '下一个', false, left - 10)
-    if self.tab == 2 then
+    if self.tab == 2 and not self.cfg.externalBees then
         ui:control('add', 2, h - 4, '新增蜂群池', false, left)
     elseif self.tab == 4 then
         ui:control('clear-recipes', 2, h - 4, '清除配方记录', false, left)
@@ -1544,8 +1562,10 @@ function F:draw()
     else
         local rows = self:form()
         self.offset = math.max(1, math.min(self.offset, math.max(1, #rows)))
+        local hasSide = false
         for i = self.offset, math.min(#rows, self.offset + self.perPage - 1) do
             local f = rows[i]
+            hasSide = hasSide or f.kind == 'side'
             local y = 6 + (i - self.offset) * stride
             if f.kind == 'heading' then
                 local label = ui:clip(' ' .. f.label .. ' ', width - 2)
@@ -1561,15 +1581,22 @@ function F:draw()
             else
                 local labelWidth = stride == 1 and math.floor(width / 2) or width
                 ui:put(x, y, f.label, labelWidth, ink.text)
-                local editing = self.edit and self.edit.field.index == i
-                ui:control(
-                    'field:' .. i,
-                    stride == 1 and x + labelWidth or x,
-                    stride == 1 and y or y + 1,
-                    editing and self.edit.text .. '_' or self:value(f),
-                    editing,
-                    stride == 1 and width - labelWidth or width
-                )
+                local vx = stride == 1 and x + labelWidth or x
+                local vy = stride == 1 and y or y + 1
+                if f.kind == 'beeMode' then
+                    ui:button('bees:oc', vx, vy, 'OC 控制', not self.cfg.externalBees)
+                    ui:button('bees:external', vx + 11, vy, '外部控制', self.cfg.externalBees)
+                else
+                    local editing = self.edit and self.edit.field.index == i
+                    ui:control(
+                        'field:' .. i,
+                        vx,
+                        vy,
+                        editing and self.edit.text .. '_' or self:value(f),
+                        editing,
+                        stride == 1 and width - labelWidth or width
+                    )
+                end
             end
         end
         if #rows == 0 then
@@ -1581,11 +1608,11 @@ function F:draw()
             ui:control('confirm-edit', x, b.status, '确认')
             ui:control('cancel-edit', x + 10, b.status, '取消')
             ui:put(x + 20, b.status, '回车确认', width - 20, ink.dim)
-        else
+        elseif hasSide then
             ui:put(
                 x,
                 b.status,
-                '方向：左键下一项，右键上一项；首尾循环',
+                '方向可循环选择，左键下一项，右键上一项',
                 width,
                 ink.dim
             )

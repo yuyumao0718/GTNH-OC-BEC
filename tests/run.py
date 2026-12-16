@@ -35,6 +35,8 @@ for version in ('lua52', 'lua53'):
     lua.execute('dofile(ROOT .. "tests/bee_transfers.lua")')
     lua.execute('dofile(ROOT .. "tests/bee_readers.lua")')
     lua.execute('dofile(ROOT .. "tests/bee_reuse.lua")')
+    lua.execute('dofile(ROOT .. "tests/external_bees.lua")')
+    lua.execute('dofile(ROOT .. "tests/external_bee_gui.lua")')
     lua.execute('dofile(ROOT .. "tests/mature_intake.lua")')
     lua.execute('dofile(ROOT .. "tests/intake_response.lua")')
     lua.execute('dofile(ROOT .. "tests/live_recovery.lua")')

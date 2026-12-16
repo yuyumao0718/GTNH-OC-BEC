@@ -30,9 +30,22 @@ end
 local function idField()
     return field('id', '名称 / ID', 'text', '')
 end
+
+local function arrayFields(...)
+    return {
+        dev('address', '观测阵列', 'assembler'),
+        field('enabled', '启用', 'boolean', true),
+        dev('diode', '麦克斯韦门', 'bec_diode'),
+        list('nodes', '关联的传送节点', { dev('address', '节点', 'bec_io_node') }),
+        ...,
+    }
+end
+
+local externalArrayFields = arrayFields()
 C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
+    field('externalBees', '蜂群切换方式', 'boolean', false),
     num('singularityWait', '算力奇点等待阈值（秒）', 300, 1),
     num('intakeTimeout', '取料超时定位（秒，0 关闭）', 10),
     list('inventories', '元件容器连接', {
@@ -59,19 +72,19 @@ C.schema = {
             num('slot', '末影箱槽位（1–27）', 1, 1, 27),
         }),
     }),
-    list('arrays', '观测阵列', {
-        dev('address', '观测阵列', 'assembler'),
-        field('enabled', '启用', 'boolean', true),
-        dev('diode', '麦克斯韦门', 'bec_diode'),
-        list('nodes', '关联的传送节点', { dev('address', '节点', 'bec_io_node') }),
-        ref('beePool', '使用的蜂群池', 'beePools'),
-        ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
-        ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
-        list('beeBoxes', '蜂群箱连接', {
-            num('box', '箱子编号', 1, 1),
-            ref('inventory', '蜂群箱连接', 'inventories'),
-        }),
-    }),
+    list(
+        'arrays',
+        '观测阵列',
+        arrayFields(
+            ref('beePool', '使用的蜂群池', 'beePools'),
+            ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
+            ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
+            list('beeBoxes', '蜂群箱连接', {
+                num('box', '箱子编号', 1, 1),
+                ref('inventory', '蜂群箱连接', 'inventories'),
+            })
+        )
+    ),
     list('generators', '纠缠装置', {
         dev('address', '纠缠装置', 'generator'),
         ref('feed', '预缓存设备', 'feeds'),
@@ -169,7 +182,7 @@ function C.scan(component, cfg)
             if not saved[d.address] then
                 local x = C.newRecord(fields)
                 x.address = d.address
-                if #cfg.beePools == 1 then
+                if not cfg.externalBees and #cfg.beePools == 1 then
                     x.beePool = cfg.beePools[1].id
                 end
                 cfg.arrays[#cfg.arrays + 1] = x
@@ -278,6 +291,9 @@ function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
     end
+    local function childFields(f)
+        return cfg.externalBees and f.key == 'arrays' and externalArrayFields or f.fields
+    end
     local function basic(fields, value, path)
         for _, f in ipairs(fields) do
             local v = value[f.key]
@@ -285,7 +301,7 @@ function C.validate(cfg, component, U, progress)
             if f.kind == 'list' then
                 assert(type(v) == 'table', p .. '必须是列表')
                 for i, x in ipairs(v) do
-                    basic(f.fields, x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
+                    basic(childFields(f), x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
                 end
             elseif f.kind == 'number' then
                 assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
@@ -303,7 +319,8 @@ function C.validate(cfg, component, U, progress)
     local kinds = {}
     checked.arrays = C.connectedArrays(cfg, component, kinds)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
-    local inventoryIds, poolIds = C.bindingIds(checked.arrays, cfg.feeds)
+    local managed = cfg.externalBees and {} or checked.arrays
+    local inventoryIds, poolIds = C.bindingIds(managed, cfg.feeds)
     local function referenced(list, ids)
         local result = {}
         for _, value in ipairs(list) do
@@ -314,7 +331,7 @@ function C.validate(cfg, component, U, progress)
         return result
     end
     checked.inventories = referenced(cfg.inventories, inventoryIds)
-    checked.beePools = referenced(cfg.beePools, poolIds)
+    checked.beePools = cfg.externalBees and {} or referenced(cfg.beePools, poolIds)
     basic(C.schema, checked, '')
     assert(#cfg.channels == 1, '请配置唯一的公共原料子网')
     local inv, feeds = U.index(checked.inventories), U.index(cfg.feeds)
@@ -378,6 +395,8 @@ function C.validate(cfg, component, U, progress)
             assert(not nodes[n.address], '节点重复分配：' .. n.address)
             nodes[n.address] = true
         end
+    end
+    for _, a in ipairs(managed) do
         local pool = assert(pools[a.beePool], '请选择使用的蜂群池：' .. a.address)
         local boxes = {}
         port(a.loadPort)
@@ -461,7 +480,7 @@ function C.validate(cfg, component, U, progress)
             for _, f in ipairs(fields) do
                 if f.kind == 'list' then
                     for _, x in ipairs(value[f.key]) do
-                        visit(f.fields, x)
+                        visit(childFields(f), x)
                     end
                 elseif f.source and f.source:sub(1, 7) == 'device:' then
                     local a = value[f.key]

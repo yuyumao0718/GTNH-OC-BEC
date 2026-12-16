@@ -149,7 +149,7 @@ local ok, err = xpcall(function()
         }, modules)
         if command == 'check' then
             engine:check()
-            if not engine:scanBees() then
+            if not cfg.externalBees and not engine:scanBees() then
                 print(
                     '检查尚未完成：蜂群元件仍在 ME-IO 端口中，归位后可再次检查。'
                 )

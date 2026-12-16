@@ -26,8 +26,6 @@ function E.new(cfg, state, io, modules)
         errors = {},
         observations = {},
         provided = {},
-        beeNodes = {},
-        beeProbes = {},
         prepareIndex = 1,
         held = {},
         nodeCache = {},
@@ -37,11 +35,8 @@ function E.new(cfg, state, io, modules)
         filterNames = {},
         filterSlots = {},
         collectAt = {},
-        poolSupport = {},
         supported = {},
         bands = {},
-        cells = {},
-        boxes = {},
     }, E)
     local learned = {}
     for key, meta in pairs(state.patterns or {}) do
@@ -53,7 +48,6 @@ function E.new(cfg, state, io, modules)
         state[key] = nil
     end
     state.patterns, state.arrays, state.queue, state.nextId = learned, {}, {}, 1
-    self.charge, self.effective = {}, {}
     self.save = function()
         if not self.learnedDirty then
             return
@@ -69,7 +63,6 @@ function E.new(cfg, state, io, modules)
         self.saveFailed, self.learnedDirty = nil, nil
     end
     self.log = modules.Log.new(cfg, io.proxy, self.U)
-    self.pools = self.U.index(cfg.beePools)
     for _, b in ipairs(cfg.bands) do
         for _, m in ipairs(self.M) do
             if m.source == b.material then
@@ -77,18 +70,27 @@ function E.new(cfg, state, io, modules)
             end
         end
     end
-    for _, pool in ipairs(cfg.beePools) do
-        local cells = {}
-        for _, c in ipairs(pool.cells) do
-            cells[c.tier] = cells[c.tier] or c
+    if not cfg.externalBees then
+        self.beeNodes, self.beeProbes = {}, {}
+        self.charge, self.effective = {}, {}
+        self.cells, self.boxes, self.poolSupport = {}, {}, {}
+        self.pools = self.U.index(cfg.beePools)
+        for _, pool in ipairs(cfg.beePools) do
+            local cells = {}
+            for _, c in ipairs(pool.cells) do
+                cells[c.tier] = cells[c.tier] or c
+            end
+            self.cells[pool.id] = cells
         end
-        self.cells[pool.id] = cells
     end
     self.storage = io.proxy(cfg.storage)
     for _, a in ipairs(cfg.arrays) do
         if a.enabled then
             self.arrays[#self.arrays + 1] = a
-            self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
+            state.arrays[a.address] = { done = 0 }
+            if not cfg.externalBees then
+                self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
+            end
         end
     end
     self.byAddress = self.U.index(self.arrays, 'address')
@@ -256,11 +258,13 @@ function E:check()
         self:startup('检查观测阵列', a, i - 1, #self.arrays)
         local d = self.io.proxy(a.diode)
         assert(d.hasWork() and d.isWorkAllowed(), '请先启动麦克斯韦门：' .. a.address)
-        for _, id in ipairs({ a.loadPort, a.unloadPort }) do
-            assert(
-                self.log:size(id) == 12,
-                '蜂群 ME-IO 端口选择有误，请检查转运器和端口方向：' .. id
-            )
+        if not self.cfg.externalBees then
+            for _, id in ipairs({ a.loadPort, a.unloadPort }) do
+                assert(
+                    self.log:size(id) == 12,
+                    '蜂群 ME-IO 端口选择有误，请检查转运器和端口方向：' .. id
+                )
+            end
         end
     end
     self:startup('检查约束场', '检查运行状态与凝聚物库存')
@@ -290,7 +294,9 @@ function E:start(previousCfg)
     end
     self:pause(true)
     self:check()
-    self:scanBees()
+    if not self.cfg.externalBees then
+        self:scanBees()
+    end
     if self.storage.getFieldStrength() ~= self.cfg.fieldLimit then
         self.storage.setFieldStrength(self.cfg.fieldLimit)
     end
@@ -487,7 +493,7 @@ function E:beeCells(a)
 end
 
 function E:poolSupports(a, meta)
-    if not meta.steps then
+    if self.cfg.externalBees or not meta.steps then
         return true
     end
     local checked = self.poolSupport[meta]
@@ -561,8 +567,7 @@ function E:scanBees()
     local pending, holes, empty = {}, {}, {}
     for i, a in ipairs(self.arrays) do
         self:startup('读取阵列蜂群', a, i - 1, #self.arrays)
-        local s = { done = 0 }
-        self.s.arrays[a.address] = s
+        local s = self.s.arrays[a.address]
         if not self.charge[a.beePool] then
             local charge, missing, sets = {}, {}, {}
             self.charge[a.beePool], holes[a.beePool], empty[a.beePool] = charge, missing, sets
@@ -1010,8 +1015,10 @@ function E:filters(a, unit)
 end
 
 function E:support(a, meta)
+    -- With external control, only the global condensate settings matter.
+    local group = self.cfg.externalBees or a.beePool
     local checked = self.supported[meta]
-    if checked and checked[a.beePool] then
+    if checked and checked[group] then
         return
     end
     for name in pairs(meta.unit) do
@@ -1022,7 +1029,7 @@ function E:support(a, meta)
     end
     assert(self:poolSupports(a, meta), '蜂群池中没有适用于该配方的蜂群')
     checked = checked or {}
-    checked[a.beePool] = true
+    checked[group] = true
     self.supported[meta] = checked
 end
 
@@ -1237,6 +1244,7 @@ end
 function E:array(a)
     local s = self.s.arrays[a.address]
     local b = s.batch
+    local external = self.cfg.externalBees
     if not b or b.phase ~= 'run' then
         self.observations[a.address] = nil
     end
@@ -1330,21 +1338,23 @@ function E:array(a)
     elseif b.phase == 'wait' then
         self:support(a, meta)
         if not self:grant(b) then
-            if self:pulse() then
-                return
+            if not self:pulse() and not external then
+                self:bees(a, s, nil)
             end
-            self:bees(a, s, nil)
             return
         end
         self:filters(a, meta.unit)
-        s.reuse = nil
-        local tier = self.N.tier(meta.steps[1].tier, self:beeCells(a))
-        if self:bees(a, s, tier) then
-            b.phase = 'run'
-            b.started = true
-            self.io.proxy(a.address).setWorkAllowed(true)
-            self.held[a.address] = nil
+        if not external then
+            s.reuse = nil
+            local tier = self.N.tier(meta.steps[1].tier, self:beeCells(a))
+            if not self:bees(a, s, tier) then
+                return
+            end
         end
+        b.phase = 'run'
+        b.started = true
+        self.io.proxy(a.address).setWorkAllowed(true)
+        self.held[a.address] = nil
     elseif b.phase == 'run' then
         if s.bee then
             local loading = s.bee.loading and s.bee.tier or nil
@@ -1359,7 +1369,7 @@ function E:array(a)
         if now and (not b.nextScan or now >= b.nextScan) then
             b.scanTier = self.provided[a.address]
             b.nextScan = now + 0.25
-            local workers = {}
+            local workers = not external and {}
             local views = {}
             for index, w in ipairs(b.workers) do
                 local cached = self:worker(w)
@@ -1376,15 +1386,18 @@ function E:array(a)
                             parallel = w.count,
                             length = meta.steps[#meta.steps].finish,
                         }
-                        workers[#workers + 1] = views[index]
+                        if workers then
+                            workers[#workers + 1] = views[index]
+                        end
                     else
                         cached.done = true
                     end
                 end
             end
             self.observations[a.address] = views
-            complete = #workers == 0
-            local ref = self.N.choose(workers, b.reference, meta.steps[#meta.steps].finish)
+            complete = not next(views)
+            local ref = workers
+                and self.N.choose(workers, b.reference, meta.steps[#meta.steps].finish)
             if ref then
                 b.reference = ref.progress
                 b.targetTier = self.N.tier(ref.tier, self:beeCells(a))
@@ -1400,18 +1413,23 @@ function E:array(a)
             self.resourcesAt = nil
             return
         end
-        if b.targetTier and self:bees(a, s, b.targetTier) and self.held[a.address] then
+        -- Recovered batches are held until their filters can be restored.
+        if
+            (external or b.targetTier and self:bees(a, s, b.targetTier)) and self.held[a.address]
+        then
             self:filters(a, meta.unit)
             self.io.proxy(a.address).setWorkAllowed(true)
             self.held[a.address] = nil
         end
     elseif b.phase == 'return' then
-        if self.stopping or s.bee or self:beeWaiting(a, s) then
-            if not self:bees(a, s, nil) then
-                return
+        if not external then
+            if self.stopping or s.bee or self:beeWaiting(a, s) then
+                if not self:bees(a, s, nil) then
+                    return
+                end
+            else
+                s.reuse = s.lease and true or nil
             end
-        else
-            s.reuse = s.lease and true or nil
         end
         s.done = s.done + b.count
         s.batch = nil
@@ -1441,7 +1459,10 @@ function E:drain()
         return false
     end
     for _, a in ipairs(self.arrays) do
-        if not self:hold(a) or not self:bees(a, self.s.arrays[a.address], nil) then
+        if
+            not self:hold(a)
+            or not self.cfg.externalBees and not self:bees(a, self.s.arrays[a.address], nil)
+        then
             return false
         end
         self:filters(a, {})

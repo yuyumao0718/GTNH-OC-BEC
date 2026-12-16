@@ -41,8 +41,12 @@ function R.check(cfg, old, U, proxy)
         )
     end
     local arrays = U.index(cfg.arrays, 'address')
-    local oldInv, newInv = U.index(old.inventories), U.index(cfg.inventories)
-    local oldPools, newPools = U.index(old.beePools), U.index(cfg.beePools)
+    local checkBees = not cfg.externalBees and not old.externalBees
+    local oldInv, newInv, oldPools, newPools
+    if checkBees then
+        oldInv, newInv = U.index(old.inventories), U.index(cfg.inventories)
+        oldPools, newPools = U.index(old.beePools), U.index(cfg.beePools)
+    end
     local function sameContainer(oldId, newId)
         local from, to = oldInv[oldId], newInv[newId]
         return from and to and from.transposer == to.transposer and from.side == to.side
@@ -86,7 +90,7 @@ function R.check(cfg, old, U, proxy)
     end
     for _, a in ipairs(old.arrays or {}) do
         local nextArray = arrays[a.address]
-        local routeChanged = a.enabled and not keepsBeeRoute(a, nextArray)
+        local routeChanged = checkBees and a.enabled and not keepsBeeRoute(a, nextArray)
         if routeChanged then
             local tip = '请先按 Q 等待蜂群归位，再修改阵列的蜂群连接：'
                 .. a.address
