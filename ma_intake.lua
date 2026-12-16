@@ -2,29 +2,17 @@
 -- No machine may consume from the receiver until its admission gate has closed.
 local I = {}
 function I.key(s)
-    local tag = ''
-    if s.hasTag then
-        assert(
-            s.tag,
-            '无法读取物品 NBT 数据，请启用 OC 的物品 NBT 访问或使用无标签原料'
-        )
-        tag = s.tag
-    end
+    local tag = s.hasTag and assert(s.tag, '无法读取物品 NBT，请启用 OC 的 NBT 访问')
+        or ''
     return 'i:' .. #s.name .. ':' .. s.name .. ':' .. tostring(s.damage or 0) .. ':' .. tag
-end
-
-function I.amount(s, fluid)
-    return fluid and (s.amount or s.size) or s.size
 end
 
 function I.inventory(items)
     local counts = {}
     for _, s in pairs(items) do
-        local n = I.amount(s)
-        if n > 0 then
+        if s.size > 0 then
             local key = I.key(s)
-            counts[key] = (counts[key] or 0) + n
-            assert(counts[key] <= 9007199254740991, '库存数量过大，OC 无法准确计数')
+            counts[key] = (counts[key] or 0) + s.size
         end
     end
     return counts
@@ -65,44 +53,38 @@ function I.singularity(outputs)
     end
 end
 
+local function patternItems(stacks, message)
+    local counts, label = {}
+    for _, s in pairs(stacks) do
+        if s.name and (s.amount or s.size) > 0 then
+            assert(s.damage ~= nil and not s.fluidPacket, message)
+            local key = I.key(s)
+            counts[key] = (counts[key] or 0) + s.size
+            label = label or s.label or s.name
+        end
+    end
+    return counts, label
+end
+
 function I.catalog(patterns)
     local result = { patterns = {} }
     for slot, p in pairs(patterns) do
         assert(p.isCraftable == false, '请将槽位 ' .. slot .. ' 中的样板设为处理样板')
-        local entry = { slot = slot, inputs = {}, outputs = {} }
-        for _, s in pairs(p.inputs) do
-            if s.name then
-                assert(
-                    not s.name:lower():find('pattern', 1, true)
-                        and not s.name:lower():find('packet', 1, true),
-                    '处理样板的输入只能包含固体原料，不能包含样板或流体'
-                )
-                local fluid = s.amount ~= nil and s.damage == nil
-                local n = I.amount(s, fluid)
-                if n > 0 then
-                    assert(
-                        not fluid,
-                        '处理样板的输入只能包含固体原料，请删除流体输入'
-                    )
-                    local key = I.key(s)
-                    entry.inputs[key] = (entry.inputs[key] or 0) + n
-                end
-            end
-        end
-        assert(next(entry.inputs), '槽位 ' .. slot .. ' 中的样板未填写固体原料')
-
-        for _, s in pairs(p.outputs) do
-            if s.name and I.amount(s, s.amount ~= nil and s.damage == nil) > 0 then
-                assert(s.damage ~= nil, '处理样板的输出必须是物品')
-                local key = I.key(s)
-                entry.outputs[key] = (entry.outputs[key] or 0) + I.amount(s, false)
-                entry.label = entry.label or s.label or s.name
-            end
-        end
-        assert(next(entry.outputs), '处理样板未填写物品输出')
-        entry.singularity = I.singularity(entry.outputs)
-        local inputs = identity(entry.inputs)
-        entry.key = #inputs .. ':' .. inputs .. identity(entry.outputs)
+        local inputs = patternItems(
+            p.inputs,
+            '处理样板的输入只能包含固体原料，请删除流体输入'
+        )
+        local outputs, label = patternItems(p.outputs, '处理样板的输出必须是物品')
+        assert(next(inputs), '槽位 ' .. slot .. ' 中的样板未填写固体原料')
+        assert(next(outputs), '处理样板未填写物品输出')
+        local signature = identity(inputs)
+        local entry = {
+            slot = slot,
+            inputs = inputs,
+            label = label,
+            singularity = I.singularity(outputs),
+            key = #signature .. ':' .. signature .. identity(outputs),
+        }
         for _, other in ipairs(result.patterns) do
             assert(
                 not subset(entry.inputs, other.inputs) and not subset(other.inputs, entry.inputs),
@@ -120,28 +102,11 @@ function I.catalog(patterns)
 end
 
 function I.identify(catalog, counts)
-    if not next(counts) then
-        return nil
-    end
     local partial
     for _, p in ipairs(catalog.patterns) do
-        local compatible = true
-        for key, n in pairs(counts) do
-            if n > 0 and not p.inputs[key] then
-                compatible = false
-                break
-            end
-        end
-        if compatible then
+        if subset(counts, p.inputs) then
             partial = true
-            local ready = true
-            for key in pairs(p.inputs) do
-                if (counts[key] or 0) == 0 then
-                    ready = false
-                    break
-                end
-            end
-            if ready then
+            if subset(p.inputs, counts) then
                 return p
             end
         end
@@ -155,18 +120,11 @@ end
 -- The largest ceil(r_i/v_i) includes that accepted partial delivery; floor-min is ready now.
 function I.receipts(pattern, counts)
     local admitted, complete = 0, math.huge
-    for key, n in pairs(counts) do
-        assert(n == 0 or pattern.inputs[key], '已接订单中出现无法识别的原料')
-    end
     for key, need in pairs(pattern.inputs) do
         local n = counts[key] or 0
         admitted = math.max(admitted, math.ceil(n / need))
         complete = math.min(complete, math.floor(n / need))
     end
-    assert(
-        admitted >= 1 and admitted <= 2147483647,
-        '一单最多支持 2147483647 份配方，请分单下单'
-    )
     assert(
         complete >= admitted - 1,
         '多份配方原料未到齐，接收库存可能被提前抽取或发生混料'

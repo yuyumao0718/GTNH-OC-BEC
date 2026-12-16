@@ -1,38 +1,28 @@
 -- Configuration edits consult the machines that still have work.
 local R = {}
 function R.idle(cfg, proxy)
-    local ch = cfg.channels and cfg.channels[1]
-    if ch and ch.buffer and ch.buffer ~= '' then
+    local ch = cfg.channels[1]
+    if ch and ch.buffer ~= '' then
         assert(
             not next(proxy(ch.buffer).getItemsInNetwork()),
             '仍有待领取的原料，请先按 Q 完成已接订单'
         )
     end
-    for _, a in ipairs(cfg.arrays or {}) do
-        if a.enabled then
-            for _, node in ipairs(a.nodes) do
-                assert(
-                    not proxy(node.address).hasWork(),
-                    '仍有节点正在加工，请先按 Q 完成已接订单'
-                )
-            end
+    for _, a in ipairs(cfg.arrays) do
+        for _, node in ipairs(a.nodes) do
+            assert(
+                not proxy(node.address).hasWork(),
+                '仍有节点正在加工，请先按 Q 完成已接订单'
+            )
         end
     end
 end
 function R.check(cfg, old, U, proxy)
-    if not old then
-        return true
-    end
-    local oldChannel = old.channels and old.channels[1]
-    local channel = cfg.channels and cfg.channels[1]
+    local oldChannel, channel = old.channels[1], cfg.channels[1]
     if
-        oldChannel
-        and channel
-        and (
-            oldChannel.buffer ~= channel.buffer
-            or oldChannel.redstone ~= channel.redstone
-            or oldChannel.gateSide ~= channel.gateSide
-        )
+        oldChannel.buffer ~= channel.buffer
+        or oldChannel.redstone ~= channel.redstone
+        or oldChannel.gateSide ~= channel.gateSide
     then
         local reader = proxy(oldChannel.buffer)
         assert(
@@ -88,9 +78,10 @@ function R.check(cfg, old, U, proxy)
         end
         return true
     end
-    for _, a in ipairs(old.arrays or {}) do
+    -- The caller has already selected the previously enabled, connected arrays.
+    for _, a in ipairs(old.arrays) do
         local nextArray = arrays[a.address]
-        local routeChanged = checkBees and a.enabled and not keepsBeeRoute(a, nextArray)
+        local routeChanged = checkBees and not keepsBeeRoute(a, nextArray)
         if routeChanged then
             local tip = '请先按 Q 等待蜂群归位，再修改阵列的蜂群连接：'
                 .. a.address
@@ -111,17 +102,15 @@ function R.check(cfg, old, U, proxy)
                 )
             end
         end
-        if
-            a.enabled and (routeChanged or not U.equal(a, nextArray) or old.storage ~= cfg.storage)
-        then
-            local bound = nextArray and nextArray.enabled and U.index(nextArray.nodes, 'address')
-                or {}
+        local same = not routeChanged
+            and nextArray
+            and nextArray.enabled
+            and old.storage == cfg.storage
+            and nextArray.diode == a.diode
+        if not same or not U.equal(a.nodes, nextArray.nodes) then
+            local bound = same and U.index(nextArray.nodes, 'address') or {}
             for _, n in ipairs(a.nodes) do
-                local same = bound[n.address]
-                    and old.storage == cfg.storage
-                    and nextArray.diode == a.diode
-                    and not routeChanged
-                if not same then
+                if not bound[n.address] then
                     local node = proxy(n.address)
                     assert(
                         not node or not node.hasWork(),

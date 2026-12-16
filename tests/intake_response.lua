@@ -296,6 +296,10 @@ do
     assert(w.e:resources(true))
     w.r:scan()
     assert(reads == 1, 'dispatch and precache share the same-pass stock snapshot')
+    w.advance()
+    w.e.now = w.e.io.time()
+    w.r:scan()
+    assert(reads == 1, 'an offset precache scan must reuse the dispatch snapshot')
     w.r.s.feeds.raw.pending[1] = { amount = 1, finish = {} }
     w.r:scan()
     assert(reads == 2, 'releasing production claims requires a subsequent stock snapshot')

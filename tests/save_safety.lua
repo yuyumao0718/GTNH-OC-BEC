@@ -101,9 +101,6 @@ do
     end
     failAt = nil
     disk.state = stable
-    local cycle = {}
-    cycle.self = cycle
-    assert(not pcall(store.write, 'state', cycle) and disk.state == stable)
     store.write('state', value)
     assert(U.equal(store.read('state'), value) and boundaries > 0)
     io.open = open
@@ -135,34 +132,25 @@ do
     local saves = w.saves
     w.e:pause()
     assert(stopped == 95 and w.saves == saves)
+end
+print('  PASS cleanup stops every reachable node even when a proxy is missing')
+
+-- Learning a recipe is the only running path that can write to disk.
+do
+    local w = make(2, 8)
     local attempts = 0
-    w.e.io.save = function()
+    w.e.io.save = function(state)
+        assert(next(state.patterns))
         attempts = attempts + 1
         error('original disk error')
     end
-    w.e.learnedDirty = true
-    assert(not pcall(w.e.save))
+    local ok, err = pcall(w.finish)
+    assert(not ok and tostring(err):find('original disk error', 1, true))
+    assert(w.admitted == 8 and w.produced == 0 and not next(w.e.errors))
     w.e:pause()
-    assert(attempts == 1, 'cleanup retried a failed save')
+    assert(attempts == 1 and w.closed, 'cleanup retried the failed save or left input open')
 end
-print('  PASS cleanup tolerates missing proxies and does not retry a failed save')
-
--- Save failures must escape per-array/channel isolation before any later work is dispatched.
-for _, where in ipairs({ 'array', 'channel' }) do
-    local w = make(2, 0)
-    w.e.ready, w.e.recovered = true, true
-    w.e.io.save = function()
-        error('disk failed in ' .. where)
-    end
-    w.e[where] = function(e)
-        e.learnedDirty = true
-        e.save()
-    end
-    local ok, err = pcall(w.e.tick, w.e)
-    assert(not ok and tostring(err):find('disk failed in ' .. where, 1, true))
-    assert(w.e.saveFailed)
-end
-print('  PASS save errors stop dispatch instead of being isolated as machine faults')
+print('  PASS recipe write errors stop dispatch and are not retried on cleanup')
 
 -- Periodic save attempts on an idle engine must not write to disk.
 do

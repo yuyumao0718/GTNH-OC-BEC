@@ -49,7 +49,7 @@ local proxy = function()
         end,
     }
 end
-local live = { arrays = { { enabled = true, nodes = { { address = 'n1' } } } } }
+local live = { channels = {}, arrays = { { enabled = true, nodes = { { address = 'n1' } } } } }
 assert(not pcall(recovery.idle, live, proxy))
 busy = false
 recovery.idle(live, proxy)

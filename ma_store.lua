@@ -14,7 +14,7 @@ function S.new(base, fs, serialization, yield)
     function self.write(name, value)
         local path = base .. name
         local f = assert(io.open(path .. '.tmp', 'w'))
-        local buffer, bytes, seen = {}, 0, {}
+        local buffer, bytes = {}, 0
         local function flush()
             if #buffer > 0 then
                 assert(f:write(table.concat(buffer)))
@@ -33,8 +33,6 @@ function S.new(base, fs, serialization, yield)
         end
         local function encode(v)
             if type(v) == 'table' then
-                assert(not seen[v], '不能保存包含循环引用的状态')
-                seen[v] = true
                 put('{')
                 local index = 1
                 for k, item in pairs(v) do
@@ -49,7 +47,6 @@ function S.new(base, fs, serialization, yield)
                     put(',')
                 end
                 put('}')
-                seen[v] = nil
             elseif type(v) == 'string' then
                 put('"')
                 -- Short chunks avoid OC's expensive long-string pattern implementation.
@@ -59,10 +56,10 @@ function S.new(base, fs, serialization, yield)
                     end)))
                 end
                 put('"')
-            elseif type(v) == 'number' and v == v and math.abs(v) < math.huge then
+            elseif type(v) == 'number' then
                 put(string.format('%.17g', v))
             else
-                put(serialization.serialize(v))
+                put(tostring(v))
             end
         end
         local ok, err = pcall(function()

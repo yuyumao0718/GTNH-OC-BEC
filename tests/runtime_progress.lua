@@ -276,6 +276,7 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     e, r = shortage.e, shortage.r
     local proxy, waiting, betweenSamples = e.io.proxy, 0, 0
     for _ = 1, 100 do
+        local previousStock = e.stock
         shortage.tick()
         local b = e.s.arrays.a1.batch
         if b and b.phase == 'wait' and e.free and not e.resourceScan then
@@ -288,12 +289,29 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
             assert(text():find('等待凝聚物', 1, true))
             assert(not text():find('核对凝聚物库存', 1, true))
             waiting = waiting + 1
-            if e.stockAt < e.now then
+            if e.stock == previousStock then
                 betweenSamples = betweenSamples + 1
             end
         end
     end
     assert(waiting > 60 and betweenSamples > 60, 'shortage was not tested between stock samples')
+
+    local switching = make(6, 192, { nodes = 16, stageTicks = 150 })
+    e, r = switching.e, switching.r
+    ui.tab, ui.selected[2], ui.arrayIndex, ui.nodeOnly = 2, 1, 1, false
+    for tier = 1, 2 do
+        for _ = 1, 500 do
+            switching.tick()
+            if e.provided.a1 == tier then
+                break
+            end
+        end
+        assert(e.provided.a1 == tier)
+        ui:runtime(e, r)
+        compareFull()
+        assert(text():find('已装载 T' .. tier, 1, true))
+        assert(not text():find('装载 T' .. tier .. ' 蜂群', 1, true))
+    end
     -- Overlapping backgrounds, a wide character crossing the dirty edge, removed text and color changes.
     local function sample(short)
         ui:begin('中文')

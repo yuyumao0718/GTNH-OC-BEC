@@ -118,6 +118,7 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
     lua.execute('ui.nodeOnly=false')
     lua.execute('''
       fixture.cfg.beePools[1]={id='ender-bees',cells={{tier=4,box=1,slot=7},{tier=10,box=2,slot=6}}}
+      fixture.engine.cells={['ender-bees']={[4]=1,[10]=1}}
       fixture.engine.provided={}
       for i=1,3 do fixture.cfg.arrays[i].beePool='ender-bees' end
       local first,second,third=fixture.cfg.arrays[1].address,fixture.cfg.arrays[2].address,fixture.cfg.arrays[3].address

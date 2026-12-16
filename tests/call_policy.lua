@@ -58,37 +58,37 @@ do
     local e, c = w.e, w.cfg.channels[1]
     local calls = watch(w.components.receiver, { 'getItemsInNetwork', 'setItemEventSubscription' })
     e.now = 0
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 1 and w.subscribed)
     e:event('network_item_changed', 'another-network')
     e.now = 1
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 1)
     for _ = 1, 100 do
         e:event('network_item_changed', c.buffer)
     end
     assert(calls.getItemsInNetwork == 1, 'events must not read or schedule recursively')
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 2, 'coalesce a burst into one snapshot')
     w.inventories.receiver.slots[1].contents = 2
     e.now = 10.99
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 2)
     e.now = 11
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 3 and w.closed and #w.state.queue == 0)
     e.now = 11.24
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 3)
     e.now = 11.25
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 4 and w.state.queue[1].count == 2)
     assert(not w.subscribed, 'queued orders must stop observing extraction changes')
     e:event('network_item_changed', c.buffer)
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 4)
     w.state.queue = {}
-    e:channel(c)
+    e:channel()
     assert(calls.getItemsInNetwork == 5, 'resubscription must read existing input immediately')
     e:pause()
     assert(not w.subscribed)
@@ -109,8 +109,8 @@ do
         end
         return original()
     end
-    e:channel(c)
-    e:channel(c)
+    e:channel()
+    e:channel()
     assert(reads == 2, 'a signal arriving during a snapshot must survive until the next pass')
 end
 print('  PASS an AE event during a network read is not lost')
@@ -393,23 +393,29 @@ print('  PASS field and gate do not repeat startup checks during runtime')
 
 do
     local w = make(1, 0)
-    w.addFeed('raw', 1)
+    w.addFeed('raw', 2)
     w.boot()
     local calls = watch(w.components['raw:g1'], { 'hasWork', 'getWorkProgress' })
-    w.e.now = 0
+    local idle = watch(w.components['raw:g2'], { 'hasWork', 'getWorkProgress' })
+    w.r:generators('raw')
+    assert(calls.hasWork == 1 and idle.hasWork == 1 and not calls.getWorkProgress)
+    w.e.now, w.time = 5, 100
     w.r:generators()
-    assert(calls.hasWork == 1 and not calls.getWorkProgress)
-    w.e.now = 4.99
-    w.r:generators()
-    assert(calls.hasWork == 1)
+    assert(calls.hasWork == 1 and idle.hasWork == 1)
     w.gens['raw:g1'].busy = true
     w.r:generators('raw')
-    assert(calls.hasWork == 2 and calls.getWorkProgress == 1)
-    w.e.now = 5
-    w.time = 100
+    assert(calls.hasWork == 2 and calls.getWorkProgress == 1 and idle.hasWork == 2)
+    w.e.now = 9.99
     w.r:generators()
-    assert(calls.hasWork == 3 and calls.getWorkProgress == 2)
+    assert(calls.hasWork == 2)
+    w.e.now, w.time = 10, 200
+    w.r:generators()
+    assert(calls.hasWork == 3 and calls.getWorkProgress == 2 and idle.hasWork == 2)
+    w.gens['raw:g1'].busy = false
+    for t = 15, 25, 5 do
+        w.e.now, w.time = t, t * 20
+        w.r:generators()
+    end
+    assert(calls.hasWork == 4 and calls.getWorkProgress == 2 and idle.hasWork == 2)
 end
-print(
-    '  PASS entanglers scan every five seconds, skip idle progress and allow critical fresh reads'
-)
+print('  PASS only busy entanglers are polled between explicit feed snapshots')

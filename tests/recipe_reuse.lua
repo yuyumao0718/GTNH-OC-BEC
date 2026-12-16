@@ -141,8 +141,8 @@ do
     local meta = { steps = { { tier = 3 } } }
     w.e.pools[w.cfg.arrays[1].beePool].cells = { { tier = 2 } }
     w.e.pools[w.cfg.arrays[2].beePool].cells = { { tier = 4 } }
-    w.e.cells[w.cfg.arrays[1].beePool] = { [2] = { tier = 2 } }
-    w.e.cells[w.cfg.arrays[2].beePool] = { [4] = { tier = 4 } }
+    w.e.cells[w.cfg.arrays[1].beePool] = { [2] = 1 }
+    w.e.cells[w.cfg.arrays[2].beePool] = { [4] = 1 }
     assert(not w.e:poolSupports(w.cfg.arrays[1], meta))
     assert(w.e:poolSupports(w.cfg.arrays[2], meta))
     local unknown = {}

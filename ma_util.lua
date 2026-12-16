@@ -31,31 +31,27 @@ function U.equal(a, b)
 end
 
 function U.integer(n, lo, hi)
-    return type(n) == 'number'
-        and n == math.floor(n)
-        and n >= (lo or 0)
-        and n <= (hi or 9007199254740991)
+    return type(n) == 'number' and n == math.floor(n) and n >= lo and n <= hi
 end
 
 function U.add(a, b, m)
-    for k, v in pairs(b or {}) do
-        a[k] = (a[k] or 0) + v * (m or 1)
-        assert(a[k] <= 9007199254740991, '数量过大，OC 无法准确计数：' .. k)
+    m = m or 1
+    for k, v in pairs(b) do
+        a[k] = (a[k] or 0) + v * m
     end
     return a
 end
 
 function U.total(a)
     local n = 0
-    for _, v in pairs(a or {}) do
+    for _, v in pairs(a) do
         n = n + v
     end
-    assert(n <= 9007199254740991, '总量过大，OC 无法准确计数')
     return n
 end
 
 function U.fits(stock, need)
-    for k, v in pairs(need or {}) do
+    for k, v in pairs(need) do
         if (stock[k] or 0) < v then
             return false
         end
@@ -78,8 +74,9 @@ end
 
 function U.index(list, key)
     local r = {}
-    for _, v in ipairs(list or {}) do
-        r[v[key or 'id']] = v
+    key = key or 'id'
+    for _, v in ipairs(list) do
+        r[v[key]] = v
     end
     return r
 end

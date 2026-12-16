@@ -11,7 +11,7 @@ local sides = { '下', '上', '北', '南', '西', '东' }
 local fluidLabels =
     { enabled = '启用预缓存', low = '库存下限 L', high = '预缓存目标 L' }
 local function find(list, key, value)
-    for i, x in ipairs(list or {}) do
+    for i, x in ipairs(list) do
         if x[key] == value then
             return x, i
         end
@@ -98,22 +98,20 @@ end
 
 function F:record(section)
     local r = self.ui.C.newRecord(self.schema[section].fields)
-    if r.id then
-        r.id = unique(
-            self.cfg[section],
-            ({ channels = '公共原料子网', beePools = '蜂群池' })[section] .. '-'
-        )
-    end
-    self.cfg[section][#self.cfg[section] + 1] = r
+    local list = self.cfg[section]
+    list[#list + 1] = r
     if section == 'beePools' then
+        r.id = unique(list, '蜂群池-')
         r.boxes = { 1 }
-    end
-    if section == 'beePools' and #self.cfg.beePools == 1 then
-        for _, a in ipairs(self.cfg.arrays) do
-            if a.beePool == '' then
-                a.beePool = r.id
+        if #list == 1 then
+            for _, a in ipairs(self.cfg.arrays) do
+                if a.beePool == '' then
+                    a.beePool = r.id
+                end
             end
         end
+    else
+        r.id = '公共原料子网-1'
     end
     return r
 end
@@ -126,34 +124,14 @@ function F:removeUnusedInventory(id)
     if not id then
         return
     end
-    for _, a in ipairs(self.cfg.arrays) do
-        if a.loadPort == id or a.unloadPort == id then
-            return
-        end
-        for _, b in ipairs(a.beeBoxes) do
-            if b.inventory == id then
-                return
-            end
-        end
-    end
-    for _, f in ipairs(self.cfg.feeds) do
-        if f.io == id then
-            return
-        end
-        for _, c in ipairs(f.cells) do
-            if c.inventory == id then
-                return
-            end
-        end
+    local used = self.ui.C.bindingIds(self.cfg.arrays, self.cfg.feeds)
+    if used[id] then
+        return
     end
     local _, i = find(self.cfg.inventories, 'id', id)
     if i then
         table.remove(self.cfg.inventories, i)
     end
-end
-
-function F:position(inv, transposer, side)
-    inv.transposer, inv.side = transposer, side
 end
 
 function F:newInventory(prefix)
@@ -176,15 +154,11 @@ end
 function F:beeBox(a, number, create)
     local b = find(a.beeBoxes, 'box', number)
     if not b and create then
-        local port = self:beePort(a, 'load')
         local inv = self:newInventory('蜂群箱')
-        if port then
-            inv.transposer = port.transposer
-        end
+        inv.transposer = self:beePort(a, 'load', true).transposer
+        self:beePort(a, 'unload', true)
         b = { box = number, inventory = inv.id }
         a.beeBoxes[#a.beeBoxes + 1] = b
-        self:beePort(a, 'load', true)
-        self:beePort(a, 'unload', true)
     end
     return b
 end
@@ -224,40 +198,27 @@ function F:feeds()
     return #self.cfg.feeds > 0 and self.cfg.feeds or { self.feedDraft }
 end
 
-function F:at(transposer, side)
-    if transposer ~= '' then
-        -- A former bee connection can now share this address. Keep its saved binding separate.
-        local feedIds = self.cfg.externalBees and self.ui.C.bindingIds({}, self.cfg.feeds)
-        for _, inv in ipairs(self.cfg.inventories) do
-            if
-                inv.transposer == transposer
-                and inv.side == side
-                and (not feedIds or feedIds[inv.id])
-            then
-                return inv
-            end
-        end
-    end
-end
-
-function F:fluidPosition(material)
-    for i, m in ipairs(self.ui.M) do
-        if m.source == material then
-            return math.floor((i - 1) / 10) + 1, (i - 1) % 10 + 1
+function F:driveAt(feed, side)
+    for _, cell in ipairs(feed.cells) do
+        local drive = self:inventory(cell.inventory)
+        if drive and drive.side == side then
+            return drive
         end
     end
 end
 
 function F:placeFeedCell(feed, cell)
-    local drive, slot = self:fluidPosition(cell.material)
+    local m = self.ui.M.byName[cell.material]
     local port = self:feedPort(feed, true)
-    local side = feed['drive' .. drive .. 'Side']
+    local side = feed['drive' .. m.drive .. 'Side']
     local old = cell.inventory
-    local inv = self:at(port.transposer, side) or self:newInventory('流体驱动器')
+    local inv = self:driveAt(feed, side) or self:newInventory('流体驱动器')
     inv.transposer, inv.side = port.transposer, side
     cell.inventory = inv.id
-    cell.slot = slot
-    self:removeUnusedInventory(old)
+    cell.slot = m.slot
+    if old ~= inv.id then
+        self:removeUnusedInventory(old)
+    end
 end
 
 function F:feedCell(feed, material, enabled)
@@ -320,29 +281,6 @@ function F:openTab(tab)
     self.selected = {}
 end
 
-function F:field(label, target, key, kind, source, lo, hi)
-    local section = ({ pool = 'beePools', array = 'arrays' })[(self:object() or {}).kind]
-    return {
-        label = label,
-        kind = kind or 'text',
-        source = source,
-        lo = lo or 0,
-        hi = hi or 9007199254740991,
-        default = key == 'name' and section and self.ui:recordName(self.cfg, section, target)
-            or nil,
-        get = function()
-            return target[key]
-        end,
-        set = function(v)
-            if key == 'name' and v == '' then
-                target[key] = nil
-            else
-                target[key] = v
-            end
-        end,
-    }
-end
-
 function F:form(fluidIndex)
     local o = self:object()
     local rows = {}
@@ -355,28 +293,37 @@ function F:form(fluidIndex)
     end
     local function add(f)
         f.index = #rows + 1
-        rows[#rows + 1] = f
-        return f
+        rows[f.index] = f
     end
     local function title(t)
         add({ kind = 'heading', label = t })
     end
     local function field(label, target, key, kind, source, lo, hi)
-        return add(self:field(label, target, key, kind, source, lo, hi))
+        local section = key == 'name' and (o.kind == 'pool' and 'beePools' or 'arrays')
+        add({
+            label = label,
+            kind = kind,
+            source = source,
+            lo = lo or 0,
+            hi = hi or 9007199254740991,
+            default = section and self.ui:recordName(self.cfg, section, target),
+            get = function()
+                return target[key]
+            end,
+            set = function(v)
+                if key == 'name' and v == '' then
+                    target[key] = nil
+                else
+                    target[key] = v
+                end
+            end,
+        })
     end
     local function action(label, run)
         add({ kind = 'action', label = label, run = run })
     end
-    local function virtual(label, kind, get, set, source, lo, hi)
-        return add({
-            label = label,
-            kind = kind,
-            get = get,
-            set = set,
-            source = source,
-            lo = lo or 0,
-            hi = hi or 9007199254740991,
-        })
+    local function virtual(label, kind, get, set, source)
+        add({ label = label, kind = kind, get = get, set = set, source = source })
     end
     if o.kind == 'field' then
         field('约束场设备', x, 'storage', 'choice', 'device:bec_storage')
@@ -466,24 +413,10 @@ function F:form(fluidIndex)
             end
         )
         title('全局加工设置（所有阵列共用）')
-        field(
-            '算力奇点等待阈值（秒）',
-            self.cfg,
-            'singularityWait',
-            'number',
-            nil,
-            1,
-            2147483647
-        )
-        field(
-            '取料超时定位（秒，0 关闭）',
-            self.cfg,
-            'intakeTimeout',
-            'number',
-            nil,
-            0,
-            2147483647
-        )
+        for _, key in ipairs({ 'singularityWait', 'intakeTimeout' }) do
+            local spec = self.schema[key]
+            field(spec.label, self.cfg, key, spec.kind, nil, spec.lo, spec.hi)
+        end
         if self.cfg.externalBees then
             return rows
         end
@@ -561,8 +494,7 @@ function F:form(fluidIndex)
             local p = self:feedPort(x)
             return p and p.transposer or ''
         end, function(v)
-            local p = self:feedPort(x, true)
-            self:position(p, v, p.side)
+            self:feedPort(x, true).transposer = v
             for _, cell in ipairs(x.cells) do
                 self:inventory(cell.inventory).transposer = v
             end
@@ -571,8 +503,7 @@ function F:form(fluidIndex)
             local p = self:feedPort(x)
             return p and p.side or 0
         end, function(v)
-            local p = self:feedPort(x, true)
-            self:position(p, p.transposer, v)
+            self:feedPort(x, true).side = v
         end)
         for drive = 1, 2 do
             local key = 'drive' .. drive .. 'Side'
@@ -585,7 +516,7 @@ function F:form(fluidIndex)
                 function(v)
                     x[key] = v
                     for _, cell in ipairs(x.cells) do
-                        if self:fluidPosition(cell.material) == drive then
+                        if self.ui.M.byName[cell.material].drive == drive then
                             self:placeFeedCell(x, cell)
                         end
                     end
@@ -595,6 +526,26 @@ function F:form(fluidIndex)
         title('按流体表顺序放置：第一台 1～10，第二台 1～9')
     end
     return rows
+end
+
+-- Keep the order and settings of existing bindings, then append new selections.
+local function selectedBindings(previous, values, slots)
+    local want, result = {}, {}
+    for _, v in ipairs(values) do
+        want[v] = true
+    end
+    for _, item in ipairs(previous) do
+        if want[item.address] then
+            result[#result + 1] = item
+            want[item.address] = nil
+        end
+    end
+    for _, v in ipairs(values) do
+        if want[v] then
+            result[#result + 1] = { address = v, slots = slots }
+        end
+    end
+    return result
 end
 
 function F:nodePicker(a)
@@ -630,23 +581,7 @@ function F:nodePicker(a)
         end,
         apply = function(values)
             assert(#values <= 16, '每台阵列最多关联 16 个传送节点')
-            local want = {}
-            for _, v in ipairs(values) do
-                want[v] = true
-            end
-            local result = {}
-            for _, n in ipairs(a.nodes) do
-                if want[n.address] then
-                    result[#result + 1] = n
-                    want[n.address] = nil
-                end
-            end
-            for _, v in ipairs(values) do
-                if want[v] then
-                    result[#result + 1] = { address = v }
-                end
-            end
-            a.nodes = result
+            a.nodes = selectedBindings(a.nodes, values)
         end,
     }
 end
@@ -742,28 +677,12 @@ function F:patternPicker(c)
             self:patternPicker(c)
         end,
         apply = function(values)
-            local want = {}
-            for _, v in ipairs(values) do
-                want[v] = true
-            end
-            local result = {}
-            for _, p in ipairs(c.patterns) do
-                if want[p.address] then
-                    result[#result + 1] = p
-                    want[p.address] = nil
-                end
-            end
-            for _, v in ipairs(values) do
-                if want[v] then
-                    result[#result + 1] = { address = v, slots = 36 }
-                end
-            end
-            c.patterns = result
+            c.patterns = selectedBindings(c.patterns, values, 36)
         end,
     }
 end
-function F:fluidField(index, key, rows)
-    for _, f in ipairs(rows or self:form(index)) do
+function F:fluidField(index, key)
+    for _, f in ipairs(self:form(index)) do
         if f.label == fluidLabels[key] then
             f.fluid = index
             f.key = key
@@ -830,9 +749,7 @@ function F:activate(f, button)
             reopen = function()
                 self:activate(f)
             end,
-            choose = function(v)
-                f.set(v)
-            end,
+            choose = f.set,
         }
     elseif f.kind ~= 'heading' then
         self:begin(f)
@@ -1033,11 +950,10 @@ function F:act(action, button)
             self:changed()
             return
         end
-        local section = o.kind == 'pool' and 'beePools'
-        if section then
-            for i, v in ipairs(self.cfg[section]) do
+        if o.kind == 'pool' then
+            for i, v in ipairs(self.cfg.beePools) do
                 if v == o.value then
-                    table.remove(self.cfg[section], i)
+                    table.remove(self.cfg.beePools, i)
                     break
                 end
             end
@@ -1217,7 +1133,7 @@ function F:value(f)
         return v and '是' or '否'
     end
     if f.kind == 'side' then
-        return tostring(v) .. ' ' .. (sides[(v or 0) + 1] or '')
+        return v .. ' ' .. sides[v + 1]
     end
     if f.kind == 'choice' and f.source and not f.source:match('^device:') then
         return self.ui:recordName(self.cfg, f.source, v)
@@ -1314,19 +1230,20 @@ function F:drawFluids(x, width, b)
     for index = first, math.min(#self.fluidRows, first + per - 1) do
         local row = self.fluidRows[index]
         local y = b.top + 1 + index - first
-        local fields = self:form(index)
+        local m = ui.M[index]
+        local enabled = find(self.cfg.bands, 'material', row.material)
+        local values = {
+            enabled and '启用' or '关闭',
+            m.short,
+            short(row.low),
+            short(row.high),
+            m.drive .. '/' .. m.slot,
+        }
         for col, key in ipairs(keys) do
-            local f = key ~= 'name' and self:fluidField(index, key, fields)
-            local value = key == 'name' and ui.M.name(row.material, true) or '--'
+            local value = values[col]
             if key == 'position' then
-                local drive, slot = self:fluidPosition(row.material)
-                value = drive .. '/' .. slot
-            end
-            if f then
-                local v = f.get()
-                value = (key == 'low' or key == 'high') and short(v) or (v and '启用' or '关闭')
-            end
-            if key == 'name' or f then
+                ui:put(positions[key], y, value, widths[col], ink.dim)
+            else
                 local selected = index == self.fluidIndex and key == self.fluidKey
                 ui:control(
                     'fluid:' .. index .. ':' .. key,
@@ -1342,12 +1259,10 @@ function F:drawFluids(x, width, b)
                         y,
                         value,
                         widths[col],
-                        f.get() and ink.green or ink.dim,
+                        enabled and ink.green or ink.dim,
                         ink.panel
                     )
                 end
-            else
-                ui:put(positions[key], y, value, widths[col], ink.dim)
             end
         end
     end
@@ -1376,10 +1291,7 @@ function F:drawFluids(x, width, b)
                 { '10M', 1e7 },
                 { '100M', 1e8 },
                 { '1G', 1e9 },
-                {
-                    '10G',
-                    1e10,
-                },
+                { '10G', 1e10 },
             }) do
                 ui:control(
                     'fluid-preset:' .. ui.exact(preset[2]),

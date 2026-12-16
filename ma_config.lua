@@ -23,7 +23,7 @@ local function dev(key, label, kind)
     return ref(key, label, 'device:' .. kind)
 end
 
-local function side(key, label)
+local function direction(key, label)
     return num(key, label, 0, 0, 5)
 end
 
@@ -42,6 +42,15 @@ local function arrayFields(...)
 end
 
 local externalArrayFields = arrayFields()
+local managedArrayFields = arrayFields(
+    ref('beePool', '使用的蜂群池', 'beePools'),
+    ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
+    ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
+    list('beeBoxes', '蜂群箱连接', {
+        num('box', '箱子编号', 1, 1),
+        ref('inventory', '蜂群箱连接', 'inventories'),
+    })
+)
 C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
@@ -51,7 +60,7 @@ C.schema = {
     list('inventories', '元件容器连接', {
         idField(),
         dev('transposer', '连接容器的转运器', 'transposer'),
-        side('side', '容器方向'),
+        direction('side', '容器方向'),
     }),
     list('channels', 'AE下单', {
         idField(),
@@ -62,7 +71,7 @@ C.schema = {
         ),
         dev('buffer', '公共原料子网 ME 控制器', 'buffer'),
         dev('redstone', '接单红石 I/O', 'redstone'),
-        side('gateSide', '红石输出方向'),
+        direction('gateSide', '红石输出方向'),
     }),
     list('beePools', '共享蜂群池', {
         idField(),
@@ -72,19 +81,7 @@ C.schema = {
             num('slot', '末影箱槽位（1–27）', 1, 1, 27),
         }),
     }),
-    list(
-        'arrays',
-        '观测阵列',
-        arrayFields(
-            ref('beePool', '使用的蜂群池', 'beePools'),
-            ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
-            ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
-            list('beeBoxes', '蜂群箱连接', {
-                num('box', '箱子编号', 1, 1),
-                ref('inventory', '蜂群箱连接', 'inventories'),
-            })
-        )
-    ),
+    list('arrays', '观测阵列', managedArrayFields),
     list('generators', '纠缠装置', {
         dev('address', '纠缠装置', 'generator'),
         ref('feed', '预缓存设备', 'feeds'),
@@ -107,44 +104,24 @@ C.schema = {
     }),
 }
 
-function C.newRecord(fields)
-    local r = {}
+function C.newRecord(fields, r)
+    r = r or {}
     for _, f in ipairs(fields) do
-        r[f.key] = f.kind == 'list' and {} or f.default
+        local key = f.key
+        if r[key] == nil then
+            r[key] = f.kind == 'list' and {} or f.default
+        elseif f.kind == 'list' then
+            assert(type(r[key]) == 'table', f.label .. '必须是列表')
+            for _, child in ipairs(r[key]) do
+                C.newRecord(f.fields, child)
+            end
+        end
     end
     return r
 end
 
 function C.defaults(cfg)
-    cfg = cfg or {}
-    local function fill(fields, value, path)
-        assert(
-            type(value) == 'table',
-            '无法读取配置结构：' .. path .. '；请重新配置'
-        )
-        for _, f in ipairs(fields) do
-            local key = f.key
-            local p = path .. f.label
-            if value[key] == nil then
-                value[key] = f.kind == 'list' and {} or f.default
-            end
-            local v = value[key]
-            if f.kind == 'list' then
-                assert(
-                    type(v) == 'table',
-                    '无法读取配置列表：' .. p .. '；请重新配置'
-                )
-                for _, x in ipairs(v) do
-                    fill(f.fields, x, p .. ' / ')
-                end
-            else
-                local kind = (f.kind == 'choice' or f.kind == 'text') and 'string' or f.kind
-                assert(type(v) == kind, '无法读取配置字段：' .. p .. '；请重新配置')
-            end
-        end
-    end
-    fill(C.schema, cfg, '')
-    return cfg
+    return C.newRecord(C.schema, cfg)
 end
 
 local nativeKinds =
@@ -165,13 +142,6 @@ function C.scan(component, cfg)
     table.sort(devices, function(a, b)
         return a.address < b.address
     end)
-    local fields
-    for _, s in ipairs(C.schema) do
-        if s.key == 'arrays' then
-            fields = s.fields
-            break
-        end
-    end
     local saved, online = {}, {}
     for _, a in ipairs(cfg.arrays) do
         saved[a.address] = true
@@ -180,7 +150,7 @@ function C.scan(component, cfg)
         if C.matches(d, 'assembler') then
             online[d.address] = true
             if not saved[d.address] then
-                local x = C.newRecord(fields)
+                local x = C.newRecord(managedArrayFields)
                 x.address = d.address
                 if not cfg.externalBees and #cfg.beePools == 1 then
                     x.beePool = cfg.beePools[1].id
@@ -291,27 +261,6 @@ function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
     end
-    local function childFields(f)
-        return cfg.externalBees and f.key == 'arrays' and externalArrayFields or f.fields
-    end
-    local function basic(fields, value, path)
-        for _, f in ipairs(fields) do
-            local v = value[f.key]
-            local p = path .. f.label
-            if f.kind == 'list' then
-                assert(type(v) == 'table', p .. '必须是列表')
-                for i, x in ipairs(v) do
-                    basic(childFields(f), x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
-                end
-            elseif f.kind == 'number' then
-                assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
-            elseif f.kind == 'boolean' then
-                assert(type(v) == 'boolean', p .. '未设置')
-            else
-                assert(type(v) == 'string' and v ~= '', p .. '未设置')
-            end
-        end
-    end
     local checked = {}
     for key, value in pairs(cfg) do
         checked[key] = value
@@ -321,9 +270,9 @@ function C.validate(cfg, component, U, progress)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
     local managed = cfg.externalBees and {} or checked.arrays
     local inventoryIds, poolIds = C.bindingIds(managed, cfg.feeds)
-    local function referenced(list, ids)
+    local function referenced(records, ids)
         local result = {}
-        for _, value in ipairs(list) do
+        for _, value in ipairs(records) do
             if ids[value.id] then
                 result[#result + 1] = value
             end
@@ -332,41 +281,95 @@ function C.validate(cfg, component, U, progress)
     end
     checked.inventories = referenced(cfg.inventories, inventoryIds)
     checked.beePools = cfg.externalBees and {} or referenced(cfg.beePools, poolIds)
-    basic(C.schema, checked, '')
-    assert(#cfg.channels == 1, '请配置唯一的公共原料子网')
-    local inv, feeds = U.index(checked.inventories), U.index(cfg.feeds)
-    for _, section in ipairs({ 'inventories', 'channels', 'feeds', 'beePools' }) do
-        local seen = {}
-        for _, x in ipairs(checked[section]) do
-            assert(not seen[x.id], '重复名称：' .. x.id)
-            seen[x.id] = true
+    local devices, count = {}, 0
+    local function device(f, address)
+        local kind = f.source:sub(8)
+        local d = devices[address]
+        if not d then
+            if progress then
+                progress(
+                    '检查设备连接',
+                    f.label
+                        .. ' · '
+                        .. address:sub(1, 12)
+                        .. '；已检查 '
+                        .. count
+                        .. ' 个设备'
+                )
+            end
+            d = {
+                kind = assert(
+                    kinds[address] or component.type(address),
+                    '组件离线：' .. f.label .. ' ' .. address
+                ),
+            }
+            devices[address] = d
+            count = count + 1
+        end
+        if kind == 'assembler' or kind == 'generator' then
+            d.methods = d.methods or component.methods(address)
+            d.name = d.name or d.methods.getName and component.invoke(address, 'getName')
+        elseif kind == 'pattern' or kind == 'buffer' then
+            d.methods = d.methods or component.methods(address)
+        end
+        assert(C.matches(d, kind), '所选组件类型不正确：' .. f.label)
+    end
+    local function visit(fields, value, path)
+        for _, f in ipairs(fields) do
+            local v = value[f.key]
+            local p = path .. f.label
+            if f.kind == 'list' then
+                local children = cfg.externalBees and f.key == 'arrays' and externalArrayFields
+                    or f.fields
+                for i, x in ipairs(v) do
+                    visit(children, x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
+                end
+            elseif f.kind == 'number' then
+                assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
+            elseif f.kind == 'boolean' then
+                assert(type(v) == 'boolean', p .. '未设置')
+            else
+                assert(type(v) == 'string' and v ~= '', p .. '未设置')
+                if component and f.source and f.source:sub(1, 7) == 'device:' then
+                    device(f, v)
+                end
+            end
         end
     end
+    visit(C.schema, checked, '')
+    if progress then
+        progress('检查设备连接', '设备连接检查完成', count, count)
+    end
+    assert(#cfg.channels == 1, '请配置唯一的公共原料子网')
+    local function byId(records)
+        local index = {}
+        for _, x in ipairs(records) do
+            assert(not index[x.id], '重复名称：' .. x.id)
+            index[x.id] = x
+        end
+        return index
+    end
+    local inv, feeds, pools = byId(checked.inventories), byId(cfg.feeds), byId(checked.beePools)
     local nodes, ports, owners, arrays, diodes = {}, {}, {}, {}, {}
+    local function face(p)
+        return p.transposer .. ':' .. p.side
+    end
     local function port(id)
-        local p = assert(inv[id], '未配置 ME-IO 端口连接：' .. tostring(id))
-        local key = p.transposer .. ':' .. p.side
+        local p = assert(inv[id], '未配置 ME-IO 端口连接：' .. id)
+        local key = face(p)
         assert(
             not ports[key],
             'ME-IO 端口重复分配，请检查转运器和端口方向：' .. id .. ' / ' .. key
         )
         ports[key] = true
+        return p
     end
-    local function own(id, slot)
-        local key = id .. ':' .. slot
-        assert(not owners[key], '元件槽位重复：' .. key)
-        owners[key] = true
-    end
-    local function connected(from, to)
-        local a, b = inv[from], inv[to]
-        assert(a and b, '请配置元件容器和 ME-IO 端口')
+    local function connected(a, b)
         assert(
             a.transposer == b.transposer,
             '元件容器和 ME-IO 端口须连接同一个转运器'
         )
-        assert(a.side ~= b.side, '元件容器和 ME-IO 端口不能使用同一方向')
     end
-    local pools = U.index(checked.beePools)
     local boxPools = {}
     for _, p in ipairs(checked.beePools) do
         assert(#p.cells > 0, '蜂群池未登记蜂群元件：' .. p.id)
@@ -377,13 +380,11 @@ function C.validate(cfg, component, U, progress)
             slots[key] = true
         end
     end
-    local patterns = {}
-    for _, c in ipairs(cfg.channels) do
-        assert(#c.patterns > 0, 'AE下单至少选择一个主网样板接口')
-        for _, p in ipairs(c.patterns) do
-            assert(not patterns[p.address], '样板接口重复分配：' .. p.address)
-            patterns[p.address] = true
-        end
+    local channel, patterns = cfg.channels[1], {}
+    assert(#channel.patterns > 0, 'AE下单至少选择一个主网样板接口')
+    for _, p in ipairs(channel.patterns) do
+        assert(not patterns[p.address], '样板接口重复分配：' .. p.address)
+        patterns[p.address] = true
     end
     for _, a in ipairs(checked.arrays) do
         assert(not arrays[a.address], '观测阵列重复分配')
@@ -399,9 +400,8 @@ function C.validate(cfg, component, U, progress)
     for _, a in ipairs(managed) do
         local pool = assert(pools[a.beePool], '请选择使用的蜂群池：' .. a.address)
         local boxes = {}
-        port(a.loadPort)
-        port(a.unloadPort)
-        connected(a.loadPort, a.unloadPort)
+        local load, unload = port(a.loadPort), port(a.unloadPort)
+        connected(load, unload)
         for _, box in ipairs(a.beeBoxes) do
             assert(
                 not boxes[box.box],
@@ -410,22 +410,15 @@ function C.validate(cfg, component, U, progress)
             boxes[box.box] = true
             local container =
                 assert(inv[box.inventory], '未配置蜂群箱连接：' .. box.inventory)
-            local face = container.transposer .. ':' .. container.side
+            local side = face(container)
             local key = a.beePool .. ':' .. box.box
             assert(
-                not boxPools[face] or boxPools[face] == key,
-                '不同蜂群箱不能使用同一转运器的同一方向：' .. face
+                not boxPools[side] or boxPools[side] == key,
+                '不同蜂群箱不能使用同一转运器的同一方向：' .. side
             )
-            for _, c in ipairs(pool.cells) do
-                if c.box == box.box then
-                    if not boxPools[face] then
-                        own(box.inventory, c.slot)
-                    end
-                end
-            end
-            boxPools[face] = key
-            connected(box.inventory, a.loadPort)
-            connected(box.inventory, a.unloadPort)
+            boxPools[side] = key
+            connected(container, load)
+            assert(not ports[side], '蜂群箱与 ME-IO 端口方向冲突：' .. side)
         end
         for _, c in ipairs(pool.cells) do
             assert(
@@ -442,24 +435,23 @@ function C.validate(cfg, component, U, progress)
         )
         band[b.material] = true
     end
-    local gen = {}
+    local gen, assigned = {}, {}
     for _, g in ipairs(cfg.generators) do
         assert(
             feeds[g.feed] and not gen[g.address],
             '纠缠装置重复配置，或未配置对应的预缓存设备'
         )
-        gen[g.address] = g.feed
+        gen[g.address], assigned[g.feed] = true, true
     end
     for _, f in ipairs(cfg.feeds) do
-        port(f.io)
-        local has = false
-        for _, g in ipairs(cfg.generators) do
-            if g.feed == f.id then
-                has = true
-            end
-        end
+        local ioPort = port(f.io)
+        local portFace = face(ioPort)
         assert(
-            has,
+            not boxPools[portFace],
+            '主网流体转运 ME-IO 端口与蜂群箱方向冲突：' .. portFace
+        )
+        assert(
+            assigned[f.id],
             '预缓存设备未关联纠缠装置，请在第 1 页启用纠缠装置：' .. f.id
         )
         local seen = {}
@@ -469,57 +461,14 @@ function C.validate(cfg, component, U, progress)
                 '预缓存流体元件重复配置，或未设置对应流体的预缓存目标'
             )
             seen[c.material] = true
-            connected(c.inventory, f.io)
-            own(c.inventory, c.slot)
-        end
-    end
-    if component then
-        local devices = {}
-        local count = 0
-        local function visit(fields, value)
-            for _, f in ipairs(fields) do
-                if f.kind == 'list' then
-                    for _, x in ipairs(value[f.key]) do
-                        visit(childFields(f), x)
-                    end
-                elseif f.source and f.source:sub(1, 7) == 'device:' then
-                    local a = value[f.key]
-                    local kind = f.source:sub(8)
-                    local d = devices[a]
-                    if not d then
-                        if progress then
-                            progress(
-                                '检查设备连接',
-                                f.label
-                                    .. ' · '
-                                    .. a:sub(1, 12)
-                                    .. '；已检查 '
-                                    .. count
-                                    .. ' 个设备'
-                            )
-                        end
-                        d = {
-                            kind = assert(
-                                kinds[a] or component.type(a),
-                                '组件离线：' .. f.label .. ' ' .. a
-                            ),
-                        }
-                        devices[a] = d
-                        count = count + 1
-                    end
-                    if kind == 'assembler' or kind == 'generator' then
-                        d.methods = d.methods or component.methods(a)
-                        d.name = d.name or d.methods.getName and component.invoke(a, 'getName')
-                    elseif kind == 'pattern' or kind == 'buffer' then
-                        d.methods = d.methods or component.methods(a)
-                    end
-                    assert(C.matches(d, kind), '所选组件类型不正确：' .. f.label)
-                end
-            end
-        end
-        visit(C.schema, checked)
-        if progress then
-            progress('检查设备连接', '设备连接检查完成', count, count)
+            local drive = assert(inv[c.inventory], '未配置流体驱动器：' .. c.inventory)
+            connected(drive, ioPort)
+            local side = face(drive)
+            assert(not boxPools[side], '流体驱动器与蜂群箱方向冲突：' .. side)
+            assert(not ports[side], '流体驱动器与 ME-IO 端口方向冲突：' .. side)
+            local slot = side .. ':' .. c.slot
+            assert(not owners[slot], '元件槽位重复：' .. slot)
+            owners[slot] = true
         end
     end
     return true, checked, kinds

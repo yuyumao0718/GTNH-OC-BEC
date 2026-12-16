@@ -1,6 +1,24 @@
 local make = assert(loadfile(ROOT .. 'tests/simplified.lua'))('fixture')
 local U = dofile(ROOT .. 'ma_util.lua')
 
+do
+    local w = make(1, 0)
+    local mover = w.components['a1:transposer']
+    local function move()
+        return w.e.log:transfer('a1:beeBox', 'a1:load', 1, 1)
+    end
+    mover.transferItem = function()
+        return 0
+    end
+    assert(not move())
+    mover.transferItem = function()
+        return nil, 'transfer failed'
+    end
+    local ok, err = pcall(move)
+    assert(not ok and err:find('transfer failed', 1, true))
+    print('  PASS empty transfer waits and component errors retain their reason')
+end
+
 for _, count in ipairs({ 6, 10, 30 }) do
     local w = make(count, 0, { nodes = 16 })
     w.share({ { tier = 1, slot = 1, count = 32 } })
@@ -39,7 +57,10 @@ do
     local w = make(1, 0)
     local a = w.cfg.arrays[1]
     local gate = w.components[a.diode]
-    local filters = { 'old_filter', 'leftover' }
+    gate.getCondensateFilterCount = function()
+        error('the filter snapshot includes every occupied slot')
+    end
+    local filters = { 'old_filter', [8] = 'leftover' }
     local reads, writes = 0, 0
     gate.getCondensateFilters = function()
         reads = reads + 1
@@ -53,7 +74,7 @@ do
         writes = writes + 1
     end
     w.e:filters(a, { entangled_neutronium = 144 })
-    assert(reads == 1 and writes == 2 and filters[1] == 'entangled_neutronium' and not filters[2])
+    assert(reads == 1 and writes == 2 and filters[1] == 'entangled_neutronium' and not filters[8])
     w.e:filters(a, { entangled_neutronium = 144 })
     assert(reads == 1 and writes == 2)
     w.e:filters(a, {})

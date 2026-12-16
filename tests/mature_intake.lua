@@ -214,26 +214,6 @@ do
 end
 print('  PASS deferred OC writes take effect before opening nodes, including a minimum-only change')
 
-for _, deferred in ipairs({ false, true }) do
-    local w = make(1, 2, { nodes = 1 })
-    local n, p = w.nodes['a1:n1'], w.components['a1:n1']
-    n.min, n.max, p.getParameters = 4, 7, nil
-    w.e.io.methods = function()
-        return { setMaxParallel = deferred }
-    end
-    p.getMinParallel = function()
-        assert(deferred)
-        return n.min
-    end
-    p.getMaxParallel = function()
-        assert(deferred)
-        return n.max
-    end
-    w.finish()
-    assert(n.min == 1 and n.max == 2 and w.produced == 2)
-end
-print('  PASS a node without the combined parameter reader still uses the original setup')
-
 do
     local w = make(1, 16, { nodes = 16 })
     local cells = {}

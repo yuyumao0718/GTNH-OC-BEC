@@ -60,16 +60,15 @@ test('empty cells are checked once per start, not on every idle scan', function(
         end
         return get(side, slot)
     end
-    scan(w)
-    local initial = reads
-    assert(initial == 1)
+    w.boot()
+    assert(reads == 1, 'startup must inspect each cell')
     for _ = 1, 20 do
         scan(w)
     end
-    assert(reads == initial)
+    assert(reads == 1, 'the initial scan must reuse the empty cell count')
     w.e:pause()
-    w.boot(U.copy(w.saved))
     reads = 0
+    w.boot(U.copy(w.saved))
     scan(w)
     assert(reads == 1, 'a new engine must perform its own initial observation')
 end)

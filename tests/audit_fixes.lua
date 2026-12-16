@@ -459,6 +459,13 @@ do
     assert(w.e.errors.lane:find('已停止接单', 1, true))
     assert(not w.e.errors.lane:find('机器保持暂停', 1, true))
     assert(w.nodes['a1:n1'].progress > progress and w.closed)
+    w.e:requestStop()
+    local ok, err = pcall(w.e.drain, w.e)
+    assert(
+        not ok
+            and err:find('无法完成已接订单', 1, true)
+            and err:find(w.e.errors.lane, 1, true)
+    )
 end
 do
     local w = make(1, 0)

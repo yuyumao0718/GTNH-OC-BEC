@@ -67,6 +67,8 @@ local e = {
     cfg = cfg,
     arrays = cfg.arrays,
     M = M,
+    U = U,
+    nodeCache = {},
     stock = {},
     reserved = {},
     ready = true,
@@ -95,7 +97,13 @@ for i, a in ipairs(e.arrays) do
     local s = { done = 128 * i }
     e.s.arrays[a.address] = s
     if i < 4 then
-        s.batch = { phase = i == 3 and 'wait' or 'run', count = 128, key = 'demo', workers = {} }
+        s.batch = {
+            phase = i == 3 and 'wait' or 'run',
+            count = 128,
+            key = 'demo',
+            workers = {},
+            reserve = {},
+        }
         if i < 3 then
             e.provided[a.address] = 2
             s.lease = { [2] = { tier = 2, box = 1, slot = 2 } }

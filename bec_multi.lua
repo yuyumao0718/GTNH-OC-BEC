@@ -70,17 +70,7 @@ local function startupProgress()
 end
 
 local function configure()
-    local readable, cfg = pcall(function()
-        return C.defaults(store.read('multi.setup') or store.read('multi.cfg'))
-    end)
-    if not readable then
-        print('配置读取失败：' .. tostring(cfg))
-        io.write('输入 new 重新填写配置，或直接回车返回（不覆盖原配置）：')
-        if io.read() ~= 'new' then
-            return false
-        end
-        cfg = C.defaults()
-    end
+    local cfg = C.defaults(store.read('multi.setup') or store.read('multi.cfg'))
     local activeCfg
     local result = screen():edit(cfg, component, {
         U = U,
@@ -120,20 +110,19 @@ if command == 'setup' then
     return
 end
 local ok, err = xpcall(function()
-    local validatedCfg, previousCfg
+    local cfg, previousCfg
     repeat
         local progress, loading
         if command ~= 'check' then
             progress, loading = startupProgress()
             progress('读取配置', '正在读取设备配置')
         end
-        local cfg = validatedCfg
-            or C.defaults(assert(store.read('multi.cfg'), '请先运行 bec_multi.lua setup'))
-        if not validatedCfg then
-            local _, checked = C.validate(cfg, component, U, progress)
+        if not cfg then
+            local saved =
+                C.defaults(assert(store.read('multi.cfg'), '请先运行 bec_multi.lua setup'))
+            local _, checked = C.validate(saved, component, U, progress)
             cfg = checked
         end
-        validatedCfg = nil
         if progress then
             progress('读取配方缓存', '正在读取已学习的配方')
         end
@@ -169,7 +158,7 @@ local ok, err = xpcall(function()
         loading.cfg = cfg
         engine.loading = loading
         engine:start(previousCfg)
-        previousCfg = nil
+        previousCfg = cfg
         local refill = Refill.new(engine)
         progress('等待约束场', '等待约束场完成当前周期')
         local lastDraw
@@ -248,24 +237,20 @@ local ok, err = xpcall(function()
         end
         engine:subscribe(false)
         engine.save()
-        previousCfg = engine.cfg
         engine = nil
         if not editing then
             break
         end
-        validatedCfg = configure() or previousCfg
+        cfg = configure() or previousCfg
     until false
 end, debug.traceback)
-local paused, pauseErr = true
-if engine and command ~= 'check' then
-    paused, pauseErr = pcall(engine.pause, engine)
-end
 term.clear()
 if not ok then
     io.stderr:write(M.text(err) .. '\n')
 end
-if not paused then
-    io.stderr:write('暂停或保存失败：' .. M.text(pauseErr) .. '\n')
-elseif ok and command == 'run' then
+if engine and command ~= 'check' then
+    engine:pause()
+end
+if ok and command == 'run' then
     print('已停止。再次运行 bec_multi.lua run 可继续接单或恢复未完成配方。')
 end

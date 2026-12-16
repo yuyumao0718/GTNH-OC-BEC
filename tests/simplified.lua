@@ -69,6 +69,25 @@ test('unknown orders use all idle nodes and distribute the remainder once', func
         end
     end
 end)
+test('parallel limit applies per node, before any node takes material', function()
+    local count = 2147483648
+    local w = make(6, count, { nodes = 16 })
+    w.cfg.fieldLimit = 1e12
+    w.stock[fluid] = count * 144
+    w.boot()
+    w.finish()
+    assert(w.stock[fluid] == 0)
+    local extra = 0
+    for _, node in pairs(w.nodes) do
+        assert(node.count == 22369621 or node.count == 22369622)
+        extra = extra + node.count - 22369621
+    end
+    assert(extra == 32)
+    local single = make(1, count, { nodes = 1 })
+    local ok, err = pcall(single.finish)
+    assert(not ok and tostring(err):find('单个传送节点', 1, true))
+    assert(not single.admitted and not single.state.arrays.a1.batch and single.closed)
+end)
 test('one rare set per tier serves many arrays without locking admission', function()
     local w = make(6, 123)
     w.share({ { tier = 1, slot = 1, count = 1 }, { tier = 2, slot = 2, count = 1 } })
@@ -88,23 +107,26 @@ test('multiple colors and multiple sets preserve physical bee ownership', functi
     w.boot()
     w.finish(8000)
 end)
-test('a short recipe with a full bee set starts at its first tier and switches by progress', function()
-    local w = make(1, 1, { stageTicks = 10 })
-    w.share({ { tier = 1, slot = 1, count = 30720 }, { tier = 2, slot = 2, count = 30720 } })
-    w.boot()
-    local grades = {}
-    for _ = 1, 500 do
-        w.tick()
-        local a = w.arrays.a1
-        if a.enabled and a.tier and grades[#grades] ~= a.tier then
-            grades[#grades + 1] = a.tier
+test(
+    'a short recipe with a full bee set starts at its first tier and switches by progress',
+    function()
+        local w = make(1, 1, { stageTicks = 10 })
+        w.share({ { tier = 1, slot = 1, count = 30720 }, { tier = 2, slot = 2, count = 30720 } })
+        w.boot()
+        local grades = {}
+        for _ = 1, 500 do
+            w.tick()
+            local a = w.arrays.a1
+            if a.enabled and a.tier and grades[#grades] ~= a.tier then
+                grades[#grades + 1] = a.tier
+            end
+            if w.produced == 1 then
+                break
+            end
         end
-        if w.produced == 1 then
-            break
-        end
+        assert(U.equal(grades, { 1, 2 }) and w.produced == 1 and w.admitted == 1)
     end
-    assert(U.equal(grades, { 1, 2 }) and w.produced == 1 and w.admitted == 1)
-end)
+)
 test('restart at every durable write and bee transfer never duplicates intake', function()
     local function fresh()
         local w = make(3, 23)

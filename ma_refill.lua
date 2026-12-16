@@ -4,11 +4,9 @@ R.__index = R
 function R.new(engine)
     local self = setmetatable({
         e = engine,
-        materials = {},
-        bands = {},
+        materials = engine.M.byName,
+        bands = engine.U.index(engine.cfg.bands, 'material'),
         detail = {},
-        returns = {},
-        initialized = {},
         retry = {},
     }, R)
     local e = engine
@@ -16,34 +14,23 @@ function R.new(engine)
     self.s = { feeds = {}, generators = {}, active = {} }
     e.s.refill = self.s
     self.draining = true
-    for _, m in ipairs(e.M) do
-        self.materials[m.source] = m
-    end
-    for _, b in ipairs(e.cfg.bands) do
-        assert(self.materials[b.material], '未知流体：' .. b.material)
-        self.bands[b.material] = b
-    end
     for _, f in ipairs(e.cfg.feeds) do
-        if progress then
-            progress('检查预缓存设备', '主网流体转运 ME-IO 端口')
-        end
         local state = { pending = {} }
         self.s.feeds[f.id] = state
         self.retry[f.id] = {}
-        assert(e.log:size(f.io) == 12, '主网流体转运 ME-IO 端口应有 12 个槽')
         for i, c in ipairs(f.cells) do
             if progress then
                 progress('盘点预缓存元件', e.M.name(c.material), i - 1, #f.cells)
             end
             local stack = e.log:stack(c.inventory, c.slot)
-            if stack then
-                self:cell(c, stack)
-            else
+            if not stack then
                 assert(
                     not state.loading and (e.log:stack(f.io, 1) or e.log:stack(f.io, 7)),
                     '请将预缓存流体元件放回登记的驱动器槽位'
                 )
                 state.loading = { index = i, phase = 'io' }
+            elseif stack.storedFluidCount >= self.materials[c.material].unit then
+                state.pending[i] = { amount = stack.storedFluidCount }
             end
         end
         if progress then
@@ -51,27 +38,6 @@ function R.new(engine)
         end
     end
     return self
-end
-
-function R:cell(c, stack)
-    local e = self.e
-    local source = c.inventory
-    stack = stack
-        or assert(
-            e.log:stack(source, c.slot),
-            '指定驱动器槽位中没有流体元件：' .. source .. ':' .. c.slot
-        )
-    assert(
-        stack.storedFluidCount and stack.remainingFluidCount,
-        '驱动器槽位须放置已分区的 ME 流体存储元件'
-    )
-    for _, fluid in pairs(stack.availableFluids or {}) do
-        assert(
-            fluid.name == c.material,
-            '流体元件中含有其他流体，预期流体为：' .. c.material
-        )
-    end
-    return stack.storedFluidCount, stack.storedFluidCount + stack.remainingFluidCount
 end
 
 function R:generators(feed)
@@ -83,21 +49,20 @@ function R:generators(feed)
         self.generatorAt = e.io.time() + 5
     end
     for _, g in ipairs(e.cfg.generators) do
-        if not feed or g.feed == feed then
+        local s = self.s.generators[g.address]
+        -- Startup and emptying a cell can reveal new work. Between them, follow busy machines only.
+        if g.feed == feed or (not feed and s.busy) then
             local p = e.io.proxy(g.address)
             local busy = p.hasWork()
             local progress = busy and p.getWorkProgress() or 0
-            local s = self.s.generators[g.address] or { epoch = 0 }
-            self.s.generators[g.address] = s
-            if s.busy and (not busy or progress < s.progress) then
+            if not s then
+                s = { epoch = 0 }
+                self.s.generators[g.address] = s
+                p.setWorkAllowed(true)
+            elseif s.busy and (not busy or progress < s.progress) then
                 s.epoch = s.epoch + 1
             end
             s.busy, s.progress = busy, progress
-            self.enabled = self.enabled or {}
-            if not self.enabled[g.address] then
-                p.setWorkAllowed(true)
-                self.enabled[g.address] = true
-            end
         end
     end
 end
@@ -106,49 +71,36 @@ function R:observe(f)
     local e = self.e
     local s = self.s.feeds[f.id]
     local released = false
-    for i, c in ipairs(f.cells) do
-        if not s.loading or s.loading.index ~= i then
-            local m = self.materials[c.material]
-            local pending = s.pending[i]
-            local amount
-            if not self.initialized[f.id] or pending and not pending.finish then
-                amount = self:cell(c)
+    for i, pending in pairs(s.pending) do
+        if pending.finish then
+            local done = true
+            for address, epoch in pairs(pending.finish) do
+                local g = self.s.generators[address]
+                if g.busy and g.epoch < epoch then
+                    done = false
+                    break
+                end
             end
-            -- A machine can start between the earlier machine sample and this cell read.
-            if pending and not pending.finish and amount < m.unit then
+            if done then
+                s.pending[i] = nil
+                released = true
+            end
+        else
+            local c = f.cells[i]
+            local amount = e.log:stack(c.inventory, c.slot).storedFluidCount
+            if amount < self.materials[c.material].unit then
+                -- The last input may have started a cycle since the preceding machine read.
                 self:generators(f.id)
-            end
-            if pending then
-                if pending.finish then
-                    local done = true
-                    for address, epoch in pairs(pending.finish) do
-                        local g = self.s.generators[address]
-                        if g.busy and g.epoch < epoch then
-                            done = false
-                        end
-                    end
-                    if done then
-                        s.pending[i] = nil
-                        released = true
-                    end
-                elseif amount < m.unit then
-                    pending.finish = {}
-                    for _, g in ipairs(e.cfg.generators) do
-                        if g.feed == f.id then
-                            local gs = self.s.generators[g.address]
-                            if gs.busy then
-                                pending.finish[g.address] = gs.epoch + 1
-                            end
-                        end
+                pending.finish = {}
+                for _, g in ipairs(e.cfg.generators) do
+                    local gs = self.s.generators[g.address]
+                    if g.feed == f.id and gs.busy then
+                        pending.finish[g.address] = gs.epoch + 1
                     end
                 end
             end
-            if not s.pending[i] and amount and amount >= m.unit then
-                s.pending[i] = { amount = amount }
-            end
         end
     end
-    self.initialized[f.id] = true
     return released
 end
 
@@ -165,21 +117,16 @@ function R:receive(f)
             task.phase = 'io'
         end
     elseif task.phase == 'io' then
-        local wait = self.returns[f.id]
-        if not wait or wait.task ~= task then
-            wait = { task = task, since = e.now }
-            self.returns[f.id] = wait
-        end
-        if e.now < (wait.nextAt or -math.huge) then
+        task.since = task.since or e.now
+        if task.nextAt and e.now < task.nextAt then
             return
         end
         local stack = e.log:stack(f.io, 7)
         if stack then
-            self.returns[f.id] = nil
-            task.amount = self:cell(c, stack)
+            task.amount = stack.storedFluidCount
             task.phase = 'back'
-        elseif e.now - wait.since >= 30 then
-            wait.nextAt = e.now + 1
+        elseif e.now - task.since >= 30 then
+            task.nextAt = e.now + 1
         end
     elseif task.phase == 'back' then
         if e.log:transfer(f.io, c.inventory, 7, c.slot) then
@@ -250,8 +197,10 @@ function R:scan()
             return
         end
     end
-    -- Clearing a completed production claim must precede the matching stock read.
-    e:stockRead(released)
+    -- Reuse the dispatch snapshot until an in-flight amount leaves the pending total.
+    if released then
+        e.stock = e.storage.getStoredCondensate()
+    end
     local pending = {}
     for _, f in ipairs(e.cfg.feeds) do
         local s = self.s.feeds[f.id]
@@ -306,7 +255,8 @@ function R:scan()
                     and not s.pending[i]
                     and e.now >= (self.retry[f.id][i] or 0)
                 then
-                    local _, cap = self:cell(c)
+                    local stack = e.log:stack(c.inventory, c.slot)
+                    local cap = stack.storedFluidCount + stack.remainingFluidCount
                     if capacity + cap <= e.cfg.fieldLimit then
                         s.cursor = i
                         s.loading = { index = i, phase = 'out', capacity = cap }

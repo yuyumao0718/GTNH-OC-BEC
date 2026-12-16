@@ -50,10 +50,6 @@ function G.new(gpu, event, unicode, config, materials)
         w, h = gpu.getResolution()
     end
     self.w, self.h = w, h
-    assert(
-        self.w >= 80 and self.h >= 25,
-        '中文配置需要至少 80×25 分辨率，请使用二级或三级显卡与屏幕'
-    )
     return self
 end
 
@@ -253,31 +249,37 @@ function G:paint()
     end
 end
 
+local sectionLabels = {
+    arrays = '观测阵列',
+    beePools = '蜂群池',
+    feeds = '预缓存设备',
+}
+
 function G:recordName(cfg, section, value)
     local key = type(value) == 'table' and (value.id or value.address) or value
-    for i, r in ipairs(cfg[section] or {}) do
+    for i, r in ipairs(cfg[section]) do
         if r == value or key and (r.id == key or r.address == key) then
             if r.name and r.name ~= '' then
                 return r.name
             end
-            if section == 'channels' and #cfg[section] == 1 then
+            if section == 'channels' then
                 return '公共原料子网'
             end
             if section == 'feeds' and #cfg[section] == 1 then
                 return '预缓存设备'
             end
-            local names = {
-                arrays = '观测阵列',
-                beePools = '蜂群池',
-                channels = '接收子网',
-                feeds = '预缓存设备',
-                inventories = '元件容器连接',
-            }
-            return (names[section] or '配置') .. ' ' .. i
+            return sectionLabels[section] .. ' ' .. i
         end
     end
     return '未选择'
 end
+
+local deviceLabels = {
+    me_controller = 'ME 控制器',
+    transposer = '转运器',
+    redstone = '红石 I/O',
+    bec_storage = '约束场',
+}
 
 function G:choices(f, cfg, devices)
     local rows = {}
@@ -285,29 +287,9 @@ function G:choices(f, cfg, devices)
         local kind = f.source:sub(8)
         for _, d in ipairs(devices) do
             if (kind ~= 'buffer' or d.kind == 'me_controller') and self.C.matches(d, kind) then
-                local names = {
-                    me_controller = 'ME 控制器',
-                    me_interface = 'ME 接口',
-                    transposer = '转运器',
-                    redstone = '红石 I/O',
-                    bec_storage = '约束场',
-                    bec_diode = '麦克斯韦门',
-                    bec_io_node = '传送节点',
-                }
-                local machines = {
-                    ['multi.bec.assembler'] = '观测阵列',
-                    ['multi.bec.generator'] = '纠缠装置',
-                }
-                local detail = names[d.kind] or machines[d.name] or d.name or d.kind
-                for _, a in ipairs(cfg.arrays) do
-                    if a.diode == d.address then
-                        detail = detail .. ' / ' .. self:recordName(cfg, 'arrays', a)
-                    end
-                end
-                for _, c in ipairs(cfg.channels) do
-                    if c.buffer == d.address then
-                        detail = detail .. ' / ' .. self:recordName(cfg, 'channels', c)
-                    end
+                local detail = deviceLabels[d.kind]
+                if kind == 'buffer' and cfg.channels[1].buffer == d.address then
+                    detail = detail .. ' / ' .. self:recordName(cfg, 'channels', cfg.channels[1])
                 end
                 rows[#rows + 1] = { label = d.address, value = d.address, detail = detail }
             end
@@ -364,17 +346,14 @@ local function phase(e, b, s)
         local i = b.intakeCheck.first
         return i and '节点 #' .. i .. ' 取料异常' or '已取料，等待整单确认'
     end
-    if not e.cfg.externalBees and s and s.bee then
+    if not e.cfg.externalBees and s.bee then
         return (s.bee.loading and '装载 T' or '回收 T') .. s.bee.tier .. ' 蜂群'
     end
-    if not e.cfg.externalBees and s and s.request then
+    if not e.cfg.externalBees and s.request then
         return '等待 T' .. s.request.tier .. ' 蜂群'
     end
     if b.phase == 'wait' and not b.granted then
-        local demand = 0
-        for _, required in pairs(b.reserve or {}) do
-            demand = demand + required
-        end
+        local demand = e.U.total(b.reserve)
         if demand > e.cfg.fieldLimit then
             return '场强容量不足',
                 string.format(
@@ -386,10 +365,8 @@ local function phase(e, b, s)
         if not e.free or e.resourceScan then
             return '核对凝聚物库存'
         end
-        for id, required in pairs(b.reserve or {}) do
-            if required > (e.free[id] or 0) then
-                return '等待凝聚物'
-            end
+        if not e.U.fits(e.free, b.reserve) then
+            return '等待凝聚物'
         end
         if not e.resourcesFresh then
             return '核对凝聚物库存'
@@ -422,23 +399,14 @@ end
 
 function G:beeWait(e, a)
     local s = e.s.arrays[a.address]
-    local request = s and s.request
+    local request = s.request
     if not request then
         return
     end
-    local count, owners = 0, {}
-    for _, pool in ipairs(e.cfg.beePools) do
-        if pool.id == a.beePool then
-            for _, cell in ipairs(pool.cells) do
-                if cell.tier == request.tier then
-                    count = count + 1
-                end
-            end
-        end
-    end
+    local count, owners = e.cells[a.beePool][request.tier], {}
     for _, other in ipairs(e.arrays) do
         local state = e.s.arrays[other.address]
-        if other.beePool == a.beePool and state and state.lease and state.lease[request.tier] then
+        if other.beePool == a.beePool and state.lease and state.lease[request.tier] then
             owners[#owners + 1] = self:recordName(e.cfg, 'arrays', other)
         end
     end
@@ -475,17 +443,12 @@ function G:runtime(e, refill)
         self:button(action[1], actionX, 1, action[2])
         actionX = actionX + self.u.wlen(action[2]) + 4
     end
-    local total, active, done = 0, 0, 0
-    for _, n in pairs(e.stock or {}) do
-        total = total + n
-    end
+    local total, active, done = e.U.total(e.stock), 0, 0
     for _, a in ipairs(e.arrays) do
         local s = e.s.arrays[a.address]
-        if s then
-            done = done + (s.done or 0)
-            if s.batch then
-                active = active + 1
-            end
+        done = done + s.done
+        if s.batch then
+            active = active + 1
         end
     end
     local warning = self:intakeWarning(e)
@@ -495,8 +458,7 @@ function G:runtime(e, refill)
         warning
             or e.stopping and e.cfg.externalBees and '正在完成已接订单，可按 Ctrl+C 立即暂停'
             or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
-            or e.ready and ''
-            or '等待约束场完成当前周期',
+            or '',
         w - 3,
         warning and ink.amber or ink.green
     )
@@ -519,7 +481,7 @@ function G:runtime(e, refill)
     self:put(
         2,
         4,
-        '库存 ' .. amount(e.stock and total) .. ' / ' .. amount(e.cfg.fieldLimit) .. ' L',
+        '库存 ' .. amount(total) .. ' / ' .. amount(e.cfg.fieldLimit) .. ' L',
         w - 3,
         ink.cyan
     )
@@ -529,31 +491,26 @@ function G:runtime(e, refill)
         self:button('tab:' .. i, 2 + (i - 1) * 12, 6, label, self.tab == i)
     end
     self:put(40, 6, '~ 为约数', w - 41, ink.dim)
-    local fluids, known = {}, {}
-    for _, b in ipairs(e.cfg.bands) do
-        for _, m in ipairs(e.M) do
-            if b.material == m.source then
-                fluids[#fluids + 1] = { id = m.condensate, band = b }
-                known[m.condensate] = true
+    local list, precaching = e.arrays
+    if self.tab == 1 then
+        list, precaching = {}, {}
+        local known, extras = {}, {}
+        for _, b in ipairs(e.cfg.bands) do
+            local id = e.M.byName[b.material].condensate
+            list[#list + 1] = { id = id, band = b }
+            known[id] = true
+        end
+        for id in pairs(e.stock) do
+            if not known[id] then
+                extras[#extras + 1] = id
             end
         end
-    end
-    local extras = {}
-    for id in pairs(e.stock or {}) do
-        if not known[id] then
-            extras[#extras + 1] = id
+        table.sort(extras)
+        for _, id in ipairs(extras) do
+            list[#list + 1] = { id = id }
         end
-    end
-    table.sort(extras)
-    for _, id in ipairs(extras) do
-        fluids[#fluids + 1] = { id = id }
-    end
-    local channels = {}
-    local precaching = {}
-    local refillState = refill and refill.s
-    for _, f in ipairs(e.cfg.feeds) do
-        local s = refillState and refillState.feeds[f.id]
-        if s then
+        for _, f in ipairs(e.cfg.feeds) do
+            local s = refill.s.feeds[f.id]
             for i in pairs(s.pending) do
                 precaching[f.cells[i].material] = true
             end
@@ -561,116 +518,126 @@ function G:runtime(e, refill)
                 precaching[f.cells[s.loading.index].material] = true
             end
         end
-    end
-    for _, c in ipairs(e.cfg.channels) do
-        channels[#channels + 1] = {
-            label = '接单：' .. self:recordName(e.cfg, 'channels', c),
-            status = warning and '取料超时，仍锁定下单接口'
-                or e.s.admission and '本单取料中，已锁定下单接口'
-                or e.status[c.id]
-                or '等待',
-            error = e.errors[c.id],
+    elseif self.tab == 3 then
+        local c = e.cfg.channels[1]
+        list = {
+            {
+                label = '接单：' .. self:recordName(e.cfg, 'channels', c),
+                status = warning and '取料超时，仍锁定下单接口'
+                    or e.s.admission and '本单取料中，已锁定下单接口'
+                    or e.status[c.id]
+                    or '等待',
+                error = e.errors[c.id],
+            },
         }
+        for _, f in ipairs(e.cfg.feeds) do
+            list[#list + 1] = {
+                label = '预缓存纠缠流体：' .. self:recordName(e.cfg, 'feeds', f),
+                status = refill.detail[f.id] or '等待',
+            }
+        end
     end
-    for _, f in ipairs(e.cfg.feeds) do
-        channels[#channels + 1] = {
-            label = '预缓存纠缠流体：' .. self:recordName(e.cfg, 'feeds', f),
-            status = refill and refill.detail[f.id] or '等待',
-        }
-    end
-    local list = self.tab == 1 and fluids or self.tab == 2 and e.arrays or channels
     self.count = #list
     self.perPage = math.max(1, h - 18)
-    local selected = math.max(1, math.min(self.selected[self.tab], math.max(1, #list)))
+    local selected = math.max(1, math.min(self.selected[self.tab], #list))
     self.selected[self.tab] = selected
     if self.tab == 2 then
         self.arrayIndex = selected
     end
-    self.arrayIndex = math.max(1, math.min(self.arrayIndex, math.max(1, #e.arrays)))
+    self.arrayIndex = math.min(self.arrayIndex, #e.arrays)
     local wide = w >= 120
     local left = wide and w - 49 or w - 2
-    local page = math.floor((selected - 1) / self.perPage)
-    local first = page * self.perPage + 1
-    self:put(
-        2,
-        8,
-        self.tab == 1 and '凝聚态简称 / L'
-            or self.tab == 2 and '观测阵列 / 当前批次'
-            or 'AE下单 / 状态',
-        left,
-        ink.dim
-    )
-    if self.tab == 1 then
-        self:put(left - 38, 8, '现存', 12, ink.dim)
-        self:put(left - 25, 8, '预缓存目标', 12, ink.dim)
-        self:put(left - 12, 8, '状态', 12, ink.dim)
-    end
-    for i = first, math.min(#list, first + self.perPage - 1) do
-        local y = 9 + i - first
-        local bg = i == selected and ink.selected or ink.bg
-        local r = list[i]
-        self:put(2, y, string.rep(' ', left), left, ink.text, bg)
-        self.hits[#self.hits + 1] = { id = 'row:' .. i, x = 2, y = y, w = left }
-        local prefix = i == selected and '> ' or '  '
+    local onlyNodes = not wide and self.tab == 2 and self.nodeOnly
+    if not onlyNodes then
+        local page = math.floor((selected - 1) / self.perPage)
+        local first = page * self.perPage + 1
+        self:put(
+            2,
+            8,
+            self.tab == 1 and '凝聚态简称 / L'
+                or self.tab == 2 and '观测阵列 / 当前批次'
+                or 'AE下单 / 状态',
+            left,
+            ink.dim
+        )
         if self.tab == 1 then
-            local have = e.stock and (e.stock[r.id] or 0)
-            local reserve = (e.reserved or {})[r.id] or 0
-            local status = not have and '待读取'
-                or have < reserve and '库存不足'
-                or r.band and precaching[r.band.material] and '正在预缓存'
-                or r.band and (have - reserve <= r.band.low or refillState and refillState.active[r.band.material]) and '等待预缓存'
-                or '充足'
-            self:put(2, y, prefix .. e.M.name(r.id, true), left - 42, ink.text, bg)
-            self:put(left - 38, y, amount(have), 12, ink.cyan, bg)
-            self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
-            self:put(left - 12, y, status, 12, status == '充足' and ink.green or ink.amber, bg)
-        elseif self.tab == 2 then
-            local s = e.s.arrays[r.address]
-            local b = s and s.batch
-            local label = e.errors[r.address] and '已暂停'
-                or b and phase(e, b, s)
-                or e.status[r.address]
-                or '空闲'
-            self:put(2, y, prefix .. self:recordName(e.cfg, 'arrays', r), 19, ink.cyan, bg)
-            self:put(
-                22,
-                y,
-                label
-                    .. (
-                        b
-                            and ' ×' .. b.count .. ' ' .. (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
-                        or ''
-                    ),
-                left - 20,
-                e.errors[r.address] and ink.red
-                    or b and b.intakeCheck and b.intakeCheck.first and ink.amber
-                    or ink.text,
-                bg
-            )
-        else
-            self:put(
-                2,
-                y,
-                prefix .. r.label .. '  ' .. (r.error and '已暂停' or r.status),
-                left,
-                r.error and ink.red or ink.text,
-                bg
-            )
+            self:put(left - 38, 8, '现存', 12, ink.dim)
+            self:put(left - 25, 8, '预缓存目标', 12, ink.dim)
+            self:put(left - 12, 8, '状态', 12, ink.dim)
         end
+        for i = first, math.min(#list, first + self.perPage - 1) do
+            local y = 9 + i - first
+            local bg = i == selected and ink.selected or ink.bg
+            local r = list[i]
+            self:put(2, y, string.rep(' ', left), left, ink.text, bg)
+            self.hits[#self.hits + 1] = { id = 'row:' .. i, x = 2, y = y, w = left }
+            local prefix = i == selected and '> ' or '  '
+            if self.tab == 1 then
+                local have = e.stock[r.id] or 0
+                local reserve = e.reserved[r.id] or 0
+                local status = have < reserve and '库存不足'
+                    or r.band and precaching[r.band.material] and '正在预缓存'
+                    or r.band and (have - reserve <= r.band.low or refill.s.active[r.band.material]) and '等待预缓存'
+                    or '充足'
+                self:put(2, y, prefix .. e.M.name(r.id, true), left - 42, ink.text, bg)
+                self:put(left - 38, y, amount(have), 12, ink.cyan, bg)
+                self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
+                self:put(
+                    left - 12,
+                    y,
+                    status,
+                    12,
+                    status == '充足' and ink.green or ink.amber,
+                    bg
+                )
+            elseif self.tab == 2 then
+                local s = e.s.arrays[r.address]
+                local b = s.batch
+                local label = e.errors[r.address] and '已暂停'
+                    or b and phase(e, b, s)
+                    or e.status[r.address]
+                    or '空闲'
+                self:put(2, y, prefix .. self:recordName(e.cfg, 'arrays', r), 19, ink.cyan, bg)
+                self:put(
+                    22,
+                    y,
+                    label
+                        .. (
+                            b
+                                and ' ×' .. b.count .. ' ' .. (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
+                            or ''
+                        ),
+                    left - 20,
+                    e.errors[r.address] and ink.red
+                        or b and b.intakeCheck and b.intakeCheck.first and ink.amber
+                        or ink.text,
+                    bg
+                )
+            else
+                self:put(
+                    2,
+                    y,
+                    prefix .. r.label .. '  ' .. (r.error and '已暂停' or r.status),
+                    left,
+                    r.error and ink.red or ink.text,
+                    bg
+                )
+            end
+        end
+        self:put(
+            2,
+            h - 8,
+            string.format(
+                '%d / %d  第 %d/%d 页',
+                #list > 0 and selected or 0,
+                #list,
+                page + 1,
+                math.max(1, math.ceil(#list / self.perPage))
+            ),
+            left,
+            ink.dim
+        )
     end
-    self:put(
-        2,
-        h - 8,
-        string.format(
-            '%d / %d  第 %d/%d 页',
-            #list > 0 and selected or 0,
-            #list,
-            page + 1,
-            math.max(1, math.ceil(#list / self.perPage))
-        ),
-        left,
-        ink.dim
-    )
     local row = list[selected]
     if row then
         if self.tab == 1 then
@@ -679,9 +646,9 @@ function G:runtime(e, refill)
                 2,
                 h - 4,
                 '现存 '
-                    .. exact(e.stock and (e.stock[row.id] or 0))
+                    .. exact(e.stock[row.id] or 0)
                     .. ' L  已预留 '
-                    .. exact((e.reserved or {})[row.id] or 0)
+                    .. exact(e.reserved[row.id] or 0)
                     .. ' L',
                 w - 3
             )
@@ -696,7 +663,7 @@ function G:runtime(e, refill)
             )
         elseif self.tab == 2 then
             local s = e.s.arrays[row.address]
-            local b = s and s.batch
+            local b = s.batch
             local label, explanation
             if b then
                 label, explanation = phase(e, b, s)
@@ -730,12 +697,12 @@ function G:runtime(e, refill)
             elseif not e.errors[row.address] and lines == 1 then
                 local leases = {}
                 for tier = 1, 10 do
-                    local c = s and s.lease and s.lease[tier]
+                    local c = s.lease and s.lease[tier]
                     if c then
                         leases[#leases + 1] = 'T' .. tier
                     end
                 end
-                local tier = (e.provided or {})[row.address]
+                local tier = e.provided[row.address]
                 self:put(
                     2,
                     h - 3,
@@ -744,8 +711,7 @@ function G:runtime(e, refill)
                             .. ' / '
                             .. (tier and '已装载 T' .. tier or '未装载蜂群')
                             .. ' / '
-                            .. (#leases > 0 and table.concat(leases, '，') or '未借用')
-                            .. (s and s.request and ' / 等待 T' .. s.request.tier or ''),
+                            .. (#leases > 0 and table.concat(leases, '，') or '未借用'),
                     w - 3,
                     ink.dim
                 )
@@ -772,18 +738,7 @@ function G:runtime(e, refill)
             self.nodeOnly and '返回阵列' or '查看节点',
             self.nodeOnly
         )
-        if self.nodeOnly then
-            for y = 8, h - 6 do
-                self.rows[y] = {}
-            end
-            -- Remove covered row hitboxes before drawing the node panel.
-            local hits = {}
-            for _, hit in ipairs(self.hits) do
-                if hit.y < 8 or hit.y > h - 6 then
-                    hits[#hits + 1] = hit
-                end
-            end
-            self.hits = hits
+        if onlyNodes then
             self:arrayPanel(e, 2, 8, w - 3, h - 8)
         end
     end
@@ -800,16 +755,13 @@ end
 
 function G:arrayPanel(e, x, top, width, bottom)
     local a = e.arrays[self.arrayIndex]
-    if not a then
-        return
-    end
     local s = e.s.arrays[a.address]
-    local b = s and s.batch
+    local b = s.batch
     self:put(x, top, self:recordName(e.cfg, 'arrays', a), width - 20, ink.cyan)
     self:button('array-', x + width - 18, top, '上一台')
     self:button('array+', x + width - 8, top, '下一台')
     local external = e.cfg.externalBees
-    local tier = not external and (e.provided or {})[a.address]
+    local tier = not external and e.provided[a.address]
     local product = b
         and (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
     self:put(
@@ -834,7 +786,7 @@ function G:arrayPanel(e, x, top, width, bottom)
             or b and b.intakeCheck and b.intakeCheck.first and ink.amber
             or ink.green
     )
-    local observed = (e.observations or {})[a.address]
+    local observed = e.observations[a.address]
     local views, workers = {}, {}
     for _, n in pairs(observed or {}) do
         views[n.address] = n
@@ -883,7 +835,7 @@ function G:arrayPanel(e, x, top, width, bottom)
                 elseif b.phase == 'run' then
                     status = observed and '本批完成' or '待读取'
                 else
-                    local cached = (e.nodeCache or {})[address]
+                    local cached = e.nodeCache[address]
                     local accepted = b.phase ~= 'admit' or worker.accepted or b.intakeCheck
                     status = (
                         accepted and '已取料 '

@@ -14,6 +14,7 @@ local phases = {
 function E.new(cfg, state, io, modules)
     local self = setmetatable({
         cfg = cfg,
+        input = cfg.channels[1],
         s = state,
         io = io,
         U = modules.U,
@@ -21,8 +22,7 @@ function E.new(cfg, state, io, modules)
         N = modules.N,
         M = modules.M,
         status = {},
-        catalogs = {},
-        arrays = {},
+        arrays = cfg.arrays,
         errors = {},
         observations = {},
         provided = {},
@@ -31,9 +31,7 @@ function E.new(cfg, state, io, modules)
         nodeCache = {},
         maxParallel = {},
         now = 0,
-        settled = {},
         filterNames = {},
-        filterSlots = {},
         collectAt = {},
         supported = {},
         bands = {},
@@ -58,17 +56,13 @@ function E.new(cfg, state, io, modules)
                 patterns[k] = meta
             end
         end
-        self.saveFailed = true
+        -- A failed write exits the run. Cleanup must not attempt the same write again.
+        self.learnedDirty = nil
         io.save({ patterns = patterns })
-        self.saveFailed, self.learnedDirty = nil, nil
     end
     self.log = modules.Log.new(cfg, io.proxy, self.U)
     for _, b in ipairs(cfg.bands) do
-        for _, m in ipairs(self.M) do
-            if m.source == b.material then
-                self.bands[m.condensate] = true
-            end
-        end
+        self.bands[self.M.byName[b.material].condensate] = true
     end
     if not cfg.externalBees then
         self.beeNodes, self.beeProbes = {}, {}
@@ -78,42 +72,30 @@ function E.new(cfg, state, io, modules)
         for _, pool in ipairs(cfg.beePools) do
             local cells = {}
             for _, c in ipairs(pool.cells) do
-                cells[c.tier] = cells[c.tier] or c
+                cells[c.tier] = (cells[c.tier] or 0) + 1
             end
             self.cells[pool.id] = cells
         end
     end
     self.storage = io.proxy(cfg.storage)
     for _, a in ipairs(cfg.arrays) do
-        if a.enabled then
-            self.arrays[#self.arrays + 1] = a
-            state.arrays[a.address] = { done = 0 }
-            if not cfg.externalBees then
-                self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
-            end
+        state.arrays[a.address] = { done = 0 }
+        if not cfg.externalBees then
+            self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
         end
     end
     self.byAddress = self.U.index(self.arrays, 'address')
     return self
 end
 
-function E:items(address)
-    local counts = self.I.inventory(self.io.proxy(address).getItemsInNetwork())
-    return counts
+function E:items()
+    return self.I.inventory(self.io.proxy(self.input.buffer).getItemsInNetwork())
 end
 
 function E:startup(stage, detail, done, total)
     if self.io.startup then
         self.io.startup(stage, detail, done, total)
     end
-end
-
-function E:stockRead(refresh)
-    if refresh or self.stockAt ~= self.now then
-        self.stock = self.storage.getStoredCondensate()
-        self.stockAt = self.now
-    end
-    return self.stock
 end
 
 -- OC can return nil and a reason instead of throwing. A setter with no
@@ -126,7 +108,7 @@ end
 
 function E:subscribe(enabled)
     if self.subscribed ~= enabled then
-        checkWrite(self.io.proxy(self.cfg.channels[1].buffer).setItemEventSubscription(enabled))
+        checkWrite(self.io.proxy(self.input.buffer).setItemEventSubscription(enabled))
         self.subscribed = enabled
         if enabled then
             self.inputDirty = true
@@ -135,11 +117,7 @@ function E:subscribe(enabled)
 end
 
 function E:event(name, address)
-    if
-        name == 'network_item_changed'
-        and address == self.cfg.channels[1].buffer
-        and self.subscribed
-    then
+    if name == 'network_item_changed' and address == self.input.buffer and self.subscribed then
         self.inputDirty = true
     end
 end
@@ -153,7 +131,8 @@ function E:worker(w)
     return cached
 end
 
-function E:gate(c, closed)
+function E:gate(closed)
+    local c = self.input
     local locked = self.stopping or closed
     if self.gateOutput ~= locked then
         checkWrite(self.io.proxy(c.redstone).setOutput(c.gateSide, locked and 15 or 0))
@@ -164,7 +143,7 @@ end
 function E:requestStop()
     self.stopping = true
     self.inputDirty = true
-    self:gate(self.cfg.channels[1], true)
+    self:gate(true)
 end
 
 function E:pulse()
@@ -199,9 +178,11 @@ function E:pause(starting)
         end
     end
     attempt('取消原料子网订阅', self.subscribe, self, false)
-    attempt('锁定下单接口', self.gate, self, self.cfg.channels[1], true)
+    attempt('锁定下单接口', self.gate, self, true)
     for i, a in ipairs(self.arrays) do
-        self:startup('暂停节点取料', a, i - 1, #self.arrays)
+        if starting then
+            self:startup('暂停节点取料', a, i - 1, #self.arrays)
+        end
         if starting and self.idleArrays[a.address] then
             self.held[a.address] = true
         else
@@ -225,58 +206,31 @@ function E:pause(starting)
     if failure then
         error(failure, 0)
     end
-    if not self.saveFailed then
-        self.save()
-    end
-end
-
-function E:catalogsRead()
-    for _, c in ipairs(self.cfg.channels) do
-        local patterns = {}
-        for index, source in ipairs(c.patterns) do
-            local p = self.io.proxy(source.address)
-            for slot = 1, source.slots do
-                self:startup('读取处理样板', '样板接口 ' .. index, slot - 1, source.slots)
-                local v = p.getInterfacePattern(slot)
-                if v then
-                    patterns[index .. ':' .. slot] = v
-                end
-            end
-            self:startup('读取处理样板', '样板接口 ' .. index, source.slots, source.slots)
-        end
-        self.catalogs[c.id] = self.I.catalog(patterns)
-    end
+    self.save()
 end
 
 function E:check()
-    assert(
-        self.io.proxy(self.cfg.channels[1].buffer).setItemEventSubscription,
-        '公共原料子网 ME 控制器不支持物品变化事件，请检查 OC 版本'
-    )
-    self:catalogsRead()
+    local patterns = {}
+    for index, source in ipairs(self.input.patterns) do
+        local p = self.io.proxy(source.address)
+        local label = '样板接口 ' .. index
+        for slot = 1, source.slots do
+            self:startup('读取处理样板', label, slot - 1, source.slots)
+            patterns[index .. ':' .. slot] = p.getInterfacePattern(slot)
+        end
+        self:startup('读取处理样板', label, source.slots, source.slots)
+    end
+    self.catalog = self.I.catalog(patterns)
     for i, a in ipairs(self.arrays) do
         self:startup('检查观测阵列', a, i - 1, #self.arrays)
-        local d = self.io.proxy(a.diode)
-        assert(d.hasWork() and d.isWorkAllowed(), '请先启动麦克斯韦门：' .. a.address)
-        if not self.cfg.externalBees then
-            for _, id in ipairs({ a.loadPort, a.unloadPort }) do
-                assert(
-                    self.log:size(id) == 12,
-                    '蜂群 ME-IO 端口选择有误，请检查转运器和端口方向：' .. id
-                )
-            end
-        end
+        assert(self.io.proxy(a.diode).hasWork(), '请先启动麦克斯韦门：' .. a.address)
     end
     self:startup('检查约束场', '检查运行状态与凝聚物库存')
-    assert(
-        self.storage.hasWork() and self.storage.isWorkAllowed(),
-        '请先启动约束场并持续供电'
-    )
+    assert(self.storage.hasWork(), '请先启动约束场并持续供电')
     assert(
         self.U.total(self.storage.getStoredCondensate()) <= self.cfg.fieldLimit,
         '凝聚物库存超过设置的场强容量'
     )
-    return true
 end
 
 function E:start(previousCfg)
@@ -304,10 +258,10 @@ function E:start(previousCfg)
     self.ready = false
 end
 
-function E:channel(c)
+function E:channel()
     if self.s.admission or #self.s.queue > 0 then
         self:subscribe(false)
-        self:gate(c, true)
+        self:gate(true)
         return
     end
     self:subscribe(true)
@@ -316,46 +270,39 @@ function E:channel(c)
     end
     self.inputDirty = false
     self.inputAt = self.now + 10
-    local counts = self:items(c.buffer)
+    local counts = self:items()
     if not next(counts) then
-        self.settled[c.id] = nil
-        self:gate(c, false)
-        self.status[c.id] = self.stopping and '已停止接单' or '等待 AE 下单'
+        self.settledAt = nil
+        self:gate(false)
+        self.status[self.input.id] = self.stopping and '已停止接单' or '等待 AE 下单'
         return
     end
-    self:gate(c, true)
-    if not self.settled[c.id] then
-        self.settled[c.id] = self.now
-        self.inputAt = self.now + 0.25
+    self:gate(true)
+    self.settledAt = self.settledAt or self.now + 0.25
+    if self.now < self.settledAt then
+        self.inputAt = self.settledAt
         return
     end
-    if self.now - self.settled[c.id] < 0.25 then
-        self.inputAt = self.settled[c.id] + 0.25
-        return
-    end
-    local p = self.I.identify(self.catalogs[c.id], counts)
+    local p = self.I.identify(self.catalog, counts)
     if not p then
-        self.status[c.id] = '等待原料到齐'
+        self.status[self.input.id] = '等待原料到齐'
         return
     end
     local count, complete = self.I.receipts(p, counts)
-    if count ~= complete or complete == 0 then
-        self.status[c.id] = '等待原料到齐'
+    if count ~= complete then
+        self.status[self.input.id] = '等待原料到齐'
         return
     end
-    self.s.patterns[p.key] = self.s.patterns[p.key] or { pattern = p }
+    self.s.patterns[p.key] = self.s.patterns[p.key] or {}
     self.s.patterns[p.key].pattern = p
     self.s.queue[1] = { key = p.key, count = count }
-    self.settled[c.id] = nil
+    self.settledAt = nil
     self:subscribe(false)
 end
 
 function E:remaining(s, visit)
     local b = s.batch
-    if not b or not b.granted then
-        return {}
-    end
-    if b.phase == 'return' then
+    if not b or not b.granted or b.phase == 'return' then
         return {}
     end
     if not b.started then
@@ -375,7 +322,6 @@ function E:remaining(s, visit)
                 local full = true
                 for k, v in pairs(unit) do
                     local left = v * w.count - (consumed[k] or 0)
-                    assert(left >= 0, '节点报告的凝聚物消耗量超过配方需求')
                     result[k] = (result[k] or 0) + left
                     full = full and left == 0
                 end
@@ -436,22 +382,11 @@ function E:resources(force)
                 self.U.add(reserved, remaining)
             end
             -- Publish only a complete ledger; no new grants are issued during this scan.
-            local stock = self:stockRead(force)
-            if not self.reserved then
-                assert(
-                    self.U.total(reserved) <= self.cfg.fieldLimit,
-                    '已开工节点的剩余凝聚物需求超过场强容量'
-                )
-            end
-            self.stock, self.reserved = stock, reserved
+            self.stock, self.reserved = self.storage.getStoredCondensate(), reserved
             self.free = {}
             for k, v in pairs(self.stock) do
                 self.free[k] = math.max(0, v - (self.reserved[k] or 0))
             end
-            assert(
-                self.U.total(self.stock) <= self.cfg.fieldLimit,
-                '凝聚物库存超过场强容量'
-            )
             self.resourcesAt = self.io.time() + 1
             self.resourcesFresh = true
             return true
@@ -502,17 +437,13 @@ function E:poolSupports(a, meta)
         self.poolSupport[meta] = checked
     end
     if checked[a.beePool] == nil then
-        local cells = self:beeCells(a)
+        local highest = 0
+        for tier in pairs(self:beeCells(a)) do
+            highest = math.max(highest, tier)
+        end
         local capable = true
         for _, step in ipairs(meta.steps) do
-            local found = false
-            for tier in pairs(cells) do
-                if tier >= step.tier then
-                    found = true
-                    break
-                end
-            end
-            if not found then
+            if step.tier > highest then
                 capable = false
                 break
             end
@@ -736,10 +667,9 @@ function E:borrow(a, s, tier)
 end
 
 function E:beeWaiting(a, s)
-    for _, other in ipairs(self.cfg.arrays) do
+    for _, other in ipairs(self.arrays) do
         if other.address ~= a.address and other.beePool == a.beePool then
-            local state = self.s.arrays[other.address]
-            local request = state and state.request
+            local request = self.s.arrays[other.address].request
             if request and s.lease and s.lease[request.tier] then
                 return true
             end
@@ -777,7 +707,7 @@ function E:collectOrder(order, idle)
     end
     selected = selected or idle[1]
     if not selected then
-        self.status[self.cfg.channels[1].id] = '等待空闲阵列接收剩余算力奇点原料'
+        self.status[self.input.id] = '等待空闲阵列接收剩余算力奇点原料'
         return
     end
     local s = self.s.arrays[selected.address]
@@ -809,7 +739,7 @@ function E:schedule()
         return
     end
     local meta = self.s.patterns[order.key]
-    local idle = {}
+    local idle, nodes = {}, 0
     for _, a in ipairs(self.arrays) do
         local s = self.s.arrays[a.address]
         if
@@ -819,7 +749,12 @@ function E:schedule()
             and not self.errors[a.address]
             and self:poolSupports(a, meta)
         then
+            if not meta.pattern.singularity and order.count <= #a.nodes then
+                idle, nodes = { a }, #a.nodes
+                break
+            end
             idle[#idle + 1] = a
+            nodes = nodes + #a.nodes
         end
     end
     if meta.pattern.singularity then
@@ -827,40 +762,27 @@ function E:schedule()
         return
     end
     if #idle == 0 then
-        self.status[self.cfg.channels[1].id] = '等待空闲阵列'
+        self.status[self.input.id] = '等待空闲阵列'
         return
     end
-    for _, a in ipairs(idle) do
-        if order.count <= #a.nodes then
-            idle = { a }
-            break
-        end
-    end
-    local chosen, nodes = {}, 0
-    for _, a in ipairs(idle) do
-        chosen[#chosen + 1] = a
-        nodes = nodes + #a.nodes
-        if nodes >= order.count then
-            break
-        end
-    end
     local active = math.min(nodes, order.count)
+    assert(
+        order.count <= active * 2147483647,
+        '单个传送节点的并行数不能超过 2147483647，请拆分订单'
+    )
+    local base, extra = math.floor(order.count / active), order.count % active
     local index = 0
     local members = {}
-    for _, a in ipairs(chosen) do
+    for _, a in ipairs(idle) do
+        if index == active then
+            break
+        end
         local b = { key = order.key, count = 0, workers = {}, phase = 'admit' }
-        for _, n in ipairs(a.nodes) do
-            if index < active then
-                index = index + 1
-                local count = math.floor(order.count / active)
-                    + (index <= order.count % active and 1 or 0)
-                assert(
-                    count <= 2147483647,
-                    '每节点分配份数超过可设置的并行上限，请增加节点或减少单次下单数量'
-                )
-                b.workers[#b.workers + 1] = { address = n.address, count = count }
-                b.count = b.count + count
-            end
+        for i = 1, math.min(#a.nodes, active - index) do
+            index = index + 1
+            local count = base + (index <= extra and 1 or 0)
+            b.workers[i] = { address = a.nodes[i].address, count = count }
+            b.count = b.count + count
         end
         self.s.arrays[a.address].batch = b
         members[#members + 1] = a.address
@@ -925,7 +847,7 @@ function E:admissionTick()
     local remaining = queued
             and self.U.scale(self.s.patterns[queued.key].pattern.inputs, queued.count)
         or {}
-    if not self.U.equal(self:items(self.cfg.channels[1].buffer), remaining) then
+    if not self.U.equal(self:items(), remaining) then
         if self.cfg.intakeTimeout > 0 then
             admission.checkAt = admission.checkAt or self.io.time() + self.cfg.intakeTimeout
             if self.now >= admission.checkAt then
@@ -943,13 +865,19 @@ function E:admissionTick()
             end
         end
     end
-    local ready = false
+    -- All newly admitted workers share one pattern, including a partial singularity order.
+    local ready, checked = false, false
     for _, id in ipairs(admission.members) do
         local b = self.s.arrays[id].batch
         b.intakeCheck = nil
         for _, w in ipairs(b.workers) do
-            self:recipe(b, w)
-            w.accepted = true
+            if not w.accepted then
+                if not checked then
+                    self:recipe(b, w)
+                    checked = true
+                end
+                w.accepted = true
+            end
         end
         b.reserve = self.U.scale(self.s.patterns[b.key].unit, b.count)
         b.phase = 'wait'
@@ -965,8 +893,7 @@ function E:admissionTick()
         end
     end
     self.s.admission = nil
-    self.status[self.cfg.channels[1].id] = queued and '算力奇点还有原料待领取'
-        or '本单已取完'
+    self.status[self.input.id] = queued and '算力奇点还有原料待领取' or '本单已取完'
     self.resourcesAt = nil
     self.save()
     return ready
@@ -984,7 +911,7 @@ function E:recipe(b, w)
         own.unit, own.steps = unit, self.N.steps(n.getRecipeSteps())
         self.learnedDirty = true
     end
-    if w.key then
+    if w.key and w.key ~= b.key then
         local base = self.s.patterns[b.key]
         assert(
             self.U.equal(base.unit, own.unit) and self.U.equal(base.steps, own.steps),
@@ -1002,13 +929,15 @@ function E:filters(a, unit)
         return
     end
     local d = self.io.proxy(a.diode)
-    local slots = self.filterSlots[a.address] or d.getCondensateFilterCount()
-    self.filterSlots[a.address] = slots
-    assert(#names <= slots, '麦克斯韦门过滤槽不足')
     local before = self.filterNames[a.address] or d.getCondensateFilters()
-    for i = 1, slots do
-        if before[i] ~= names[i] then
-            d.setCondensateFilterAt(i, names[i])
+    for i, name in ipairs(names) do
+        if before[i] ~= name then
+            d.setCondensateFilterAt(i, name)
+        end
+    end
+    for i in pairs(before) do
+        if not names[i] then
+            d.setCondensateFilterAt(i, nil)
         end
     end
     self.filterNames[a.address] = names
@@ -1113,6 +1042,7 @@ function E:bees(a, s, want)
     end
     self.provided[a.address] = current
     s.bee = nil
+    self.status[a.address] = nil
     if not b.loading and want then
         return self:bees(a, s, want)
     end
@@ -1218,8 +1148,7 @@ function E:recover(a, s)
     end
 end
 
--- Read both limits directly on first use. Older drivers without getParameters
--- still initialize both limits as before.
+-- Read both limits on first use, then reuse the last maximum until it changes.
 function E:parallel(w)
     local maximum = self.maxParallel[w.address]
     if maximum == w.count then
@@ -1228,7 +1157,7 @@ function E:parallel(w)
     local node = self.io.proxy(w.address)
     local minimum = 1
     if not maximum then
-        local params = node.getParameters and assert(node.getParameters()) or {}
+        local params = assert(node.getParameters())
         minimum, maximum = params.minParallel, params.maxParallel
     end
     if minimum ~= 1 then
@@ -1313,11 +1242,7 @@ function E:array(a)
             -- The last changed node confirms the ordered OC queue has caught up.
             if b.lastWrite then
                 local node = self.io.proxy(b.lastWrite.address)
-                local params = node.getParameters and assert(node.getParameters())
-                    or {
-                        minParallel = node.getMinParallel(),
-                        maxParallel = node.getMaxParallel(),
-                    }
+                local params = assert(node.getParameters())
                 if params.maxParallel ~= b.lastWrite.count or params.minParallel ~= 1 then
                     return
                 end
@@ -1455,7 +1380,7 @@ function E:drain()
             return false
         end
     end
-    if next(self:items(self.cfg.channels[1].buffer)) then
+    if next(self:items()) then
         return false
     end
     for _, a in ipairs(self.arrays) do
@@ -1476,9 +1401,6 @@ function E:arrayTick(a)
     if not self.errors[a.address] then
         local ok, err = pcall(self.array, self, a)
         if not ok then
-            if self.saveFailed then
-                error(err, 0)
-            end
             self.errors[a.address] = err
             self.held[a.address] = nil
             self:hold(a)
@@ -1551,20 +1473,14 @@ function E:tick()
         return
     end
     self:collections()
-    for _, c in ipairs(self.cfg.channels) do
-        if not self.errors[c.id] then
-            local ok, err = pcall(self.channel, self, c)
-            if not ok then
-                if self.saveFailed then
-                    error(err, 0)
-                end
-                self.errors[c.id] = err
-                self:gate(c, true)
-            end
+    if not self.errors[self.input.id] then
+        local ok, err = pcall(self.channel, self)
+        if ok then
+            self:schedule()
+        else
+            self.errors[self.input.id] = err
+            self:gate(true)
         end
-    end
-    if not self.errors[self.cfg.channels[1].id] then
-        self:schedule()
     end
     self.processing = false
     -- Service active arrays first. Arrays needing no parameter writes can open in the same pass.

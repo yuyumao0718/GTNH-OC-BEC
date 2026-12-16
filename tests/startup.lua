@@ -44,6 +44,10 @@ local function measure(arrays, show)
     })
     w.e:start()
     w.r = Refill.new(w.e)
+    for key in pairs(calls) do
+        assert(not key:find('getInventorySize'), 'do not probe fixed ME-IO slot counts')
+        assert(not key:find('diode:isWorkAllowed'), 'the gate is already running')
+    end
     for _ = 1, 100 do
         w.tick()
         if w.e.recovered and w.e.reserved then

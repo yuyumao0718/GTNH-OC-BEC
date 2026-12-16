@@ -2,7 +2,7 @@
 local L = {}
 function L.steps(raw)
     local result = {}
-    for _, s in pairs(raw or {}) do
+    for _, s in pairs(raw) do
         result[#result + 1] = { tier = s.nanite.tier, start = s.start, finish = s['end'] }
     end
     table.sort(result, function(a, b)
@@ -29,13 +29,12 @@ function L.choose(workers, previous, length)
 end
 
 function L.tier(required, cells)
-    local selected
-    for tier in pairs(cells) do
-        if tier >= required and (not selected or tier < selected) then
-            selected = tier
+    for tier = required, 10 do
+        if cells[tier] then
+            return tier
         end
     end
-    return assert(selected, '未配置能够满足 T' .. required .. ' 的蜂群')
+    error('未配置能够满足 T' .. required .. ' 的蜂群')
 end
 
 function L.requested(steps, progress)

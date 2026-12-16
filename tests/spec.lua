@@ -562,6 +562,12 @@ test('native solid pattern identity, partial receipts, ambiguity', function()
     throws(function()
         I.catalog({ x })
     end)
+    x.inputs[1] = { name = 'test:patterned_packet', damage = 0, size = 1 }
+    assert(I.catalog({ x }).patterns[1].inputs[I.key(x.inputs[1])] == 1)
+    x.inputs[1].fluidPacket = { name = 'water', amount = 1000 }
+    throws(function()
+        I.catalog({ x })
+    end)
 end)
 
 test('discovery creates one page per assembler and keeps existing settings', function()
@@ -812,8 +818,6 @@ test('direct transfer directions are shared by reading and moving cells', functi
     local ex = dofile(ROOT .. 'examples/two-arrays.lua')
     local cfg = ex.cfg
     local editor = editorFor(cfg, ex.component)
-    editor:position(editor:inventory('bees-A'), 'TA', 5)
-    assert(editor:inventory('bees-A').side == 5)
     editor:act('tab:1')
     objectKind(editor, 'feed')
     formField(editor, '主网流体转运 ME-IO 端口方向').set(3)
@@ -851,80 +855,54 @@ test(
     end
 )
 
-test(
-    'setup requests explicit reconfiguration on unreadable files without overwriting the saved configuration',
-    function()
-        for _, answer in ipairs({ '', 'new' }) do
-            local writes = {}
-            local entered = false
-            local supplied = {
-                component = {},
-                computer = {
-                    realTime = function()
-                        return 0
-                    end,
-                },
-                event = {},
-                filesystem = {
-                    path = function()
-                        return ROOT
-                    end,
-                },
-                shell = {
-                    resolve = function()
-                        return ROOT .. 'bec_multi.lua'
-                    end,
-                },
-                serialization = {},
-                unicode = {},
-                term = { clear = function() end },
-            }
-            local oldRequire, oldDofile, oldRead = require, dofile, io.read
+test('setup propagates an unreadable file without rewriting it', function()
+    local supplied = {
+        computer = {
+            realTime = function()
+                return 0
+            end,
+        },
+        filesystem = {
+            path = function()
+                return ROOT
+            end,
+        },
+        shell = {
+            resolve = function()
+                return ROOT .. 'bec_multi.lua'
+            end,
+        },
+    }
+    local wrote = false
+    local program = assert(loadfile(
+        ROOT .. 'bec_multi.lua',
+        't',
+        setmetatable({
             require = function(name)
-                return supplied[name] or oldRequire(name)
-            end
-            io.read = function()
-                return answer
-            end
+                return supplied[name] or {}
+            end,
             dofile = function(path)
-                if path == ROOT .. 'ma_store.lua' then
-                    return {
-                        new = function()
-                            return {
-                                read = function()
-                                    error('unreadable test configuration')
-                                end,
-                                write = function(name, value)
-                                    writes[name] = value
-                                end,
-                            }
-                        end,
-                    }
-                elseif path == ROOT .. 'ma_gui.lua' then
-                    return {
-                        new = function()
-                            return {
-                                edit = function(_, cfg)
-                                    entered = true
-                                    assert(#cfg.arrays == 0)
-                                    return false
-                                end,
-                            }
-                        end,
-                    }
+                if path ~= ROOT .. 'ma_store.lua' then
+                    return dofile(path)
                 end
-                return oldDofile(path)
-            end
-            local ok, err = pcall(function()
-                assert(loadfile(ROOT .. 'bec_multi.lua'))('setup')
-            end)
-            require, dofile, io.read = oldRequire, oldDofile, oldRead
-            assert(ok, err)
-            assert(not writes['multi.cfg'] and entered == (answer == 'new'))
-            assert((writes['multi.setup'] ~= nil) == (answer == 'new'))
-        end
-    end
-)
+                return {
+                    new = function()
+                        return {
+                            read = function()
+                                error('unreadable test configuration')
+                            end,
+                            write = function()
+                                wrote = true
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }, { __index = _G })
+    ))
+    local ok, err = pcall(program, 'setup')
+    assert(not ok and err:find('unreadable test configuration', 1, true) and not wrote)
+end)
 
 test(
     'unselected and offline entanglers remain explicitly selectable without changing feeds',
@@ -1002,6 +980,7 @@ test('single precache transposer serves two drives with fixed fluid slots', func
     formField(editor, '第二台流体驱动器方向').set(3)
     second = editor:inventory(feed.cells[2].inventory)
     assert(second.side == 3 and first.side == 0)
+    editor:inventory('bees-B').side = 4
     formField(editor, '流体转运器').set('TB')
     formField(editor, '主网流体转运 ME-IO 端口方向').set(5)
     assert(#editor:form() == 6)
@@ -1180,7 +1159,7 @@ test('bee waiting details count only the selected pool and current same-tier lea
     local ui = editorFor(cfg, ex.component).ui
     local a, b = cfg.arrays[1], cfg.arrays[2]
     local tier = cfg.beePools[1].cells[1].tier
-    local e = { cfg = cfg, arrays = cfg.arrays, s = { arrays = {} } }
+    local e = Core.new(cfg, {}, { proxy = function() end }, mods)
     e.s.arrays[a.address] = { request = { tier = tier } }
     e.s.arrays[b.address] = { lease = { [tier] = { box = 1, slot = 1 } } }
     local count = 0
@@ -1220,7 +1199,7 @@ test('direct wiring validates one transposer per array', function()
     end)
 end)
 
-test('item identity keeps NBT distinctions and only checks the counting limit', function()
+test('item identity keeps NBT distinctions and inventory combines equal stacks', function()
     local a = { name = 'test:item', damage = 0, hasTag = true, tag = 'first' }
     local b = U.copy(a)
     b.tag = 'second'
@@ -1229,12 +1208,8 @@ test('item identity keeps NBT distinctions and only checks the counting limit', 
     throws(function()
         I.key(b)
     end)
-    assert(I.amount({ size = 64 }) == 64)
-    local maximum = 9007199254740991
-    assert(U.total({ maximum }) == maximum)
-    throws(function()
-        U.total({ maximum, 1 })
-    end)
+    a.size = 64
+    assert(I.inventory({ a, a })[I.key(a)] == 128)
 end)
 
 test('empty bee boxes retain independent numbers and persist across editor reopen', function()

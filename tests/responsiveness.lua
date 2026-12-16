@@ -26,9 +26,6 @@ local e = {
     arrays = {},
     save = function() end,
     log = {
-        size = function()
-            return 12
-        end,
         stack = function(_, _, slot)
             calls.cells = calls.cells + 1
             return stacks[slot]
@@ -60,7 +57,7 @@ e.io = {
     end,
 }
 local E = dofile(ROOT .. 'ma_core.lua')
-e.stockRead, e.waitingDemand = E.stockRead, E.waitingDemand
+e.waitingDemand = E.waitingDemand
 local refill = R.new(e)
 refill:tick()
 calls = { cells = 0, generators = 0, stock = 0 }

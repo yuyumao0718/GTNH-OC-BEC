@@ -79,17 +79,7 @@ local function startupProgress()
 end
 
 local function configure()
-    local readable, cfg = pcall(function()
-        return C.defaults(store.read('multi.setup') or store.read('multi.cfg'))
-    end)
-    if not readable then
-        print('配置读取失败：' .. tostring(cfg))
-        io.write('输入 new 重新填写配置，或直接回车返回（不覆盖原配置）：')
-        if io.read() ~= 'new' then
-            return false
-        end
-        cfg = C.defaults()
-    end
+    local cfg = C.defaults(store.read('multi.setup') or store.read('multi.cfg'))
     local activeCfg
     local result = screen():edit(cfg, component, {
         U = U,
@@ -129,20 +119,19 @@ if command == 'setup' then
     return
 end
 local ok, err = xpcall(function()
-    local validatedCfg, previousCfg
+    local cfg, previousCfg
     repeat
         local progress, loading
         if command ~= 'check' then
             progress, loading = startupProgress()
             progress('读取配置', '正在读取设备配置')
         end
-        local cfg = validatedCfg
-            or C.defaults(assert(store.read('multi.cfg'), '请先运行 bec_multi.lua setup'))
-        if not validatedCfg then
-            local _, checked = C.validate(cfg, component, U, progress)
+        if not cfg then
+            local saved =
+                C.defaults(assert(store.read('multi.cfg'), '请先运行 bec_multi.lua setup'))
+            local _, checked = C.validate(saved, component, U, progress)
             cfg = checked
         end
-        validatedCfg = nil
         if progress then
             progress('读取配方缓存', '正在读取已学习的配方')
         end
@@ -178,7 +167,7 @@ local ok, err = xpcall(function()
         loading.cfg = cfg
         engine.loading = loading
         engine:start(previousCfg)
-        previousCfg = nil
+        previousCfg = cfg
         local refill = Refill.new(engine)
         progress('等待约束场', '等待约束场完成当前周期')
         local lastDraw
@@ -257,25 +246,21 @@ local ok, err = xpcall(function()
         end
         engine:subscribe(false)
         engine.save()
-        previousCfg = engine.cfg
         engine = nil
         if not editing then
             break
         end
-        validatedCfg = configure() or previousCfg
+        cfg = configure() or previousCfg
     until false
 end, debug.traceback)
-local paused, pauseErr = true
-if engine and command ~= 'check' then
-    paused, pauseErr = pcall(engine.pause, engine)
-end
 term.clear()
 if not ok then
     io.stderr:write(M.text(err) .. '\n')
 end
-if not paused then
-    io.stderr:write('暂停或保存失败：' .. M.text(pauseErr) .. '\n')
-elseif ok and command == 'run' then
+if engine and command ~= 'check' then
+    engine:pause()
+end
+if ok and command == 'run' then
     print('已停止。再次运行 bec_multi.lua run 可继续接单或恢复未完成配方。')
 end
 ]=],
@@ -308,7 +293,7 @@ local function dev(key, label, kind)
     return ref(key, label, 'device:' .. kind)
 end
 
-local function side(key, label)
+local function direction(key, label)
     return num(key, label, 0, 0, 5)
 end
 
@@ -327,6 +312,15 @@ local function arrayFields(...)
 end
 
 local externalArrayFields = arrayFields()
+local managedArrayFields = arrayFields(
+    ref('beePool', '使用的蜂群池', 'beePools'),
+    ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
+    ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
+    list('beeBoxes', '蜂群箱连接', {
+        num('box', '箱子编号', 1, 1),
+        ref('inventory', '蜂群箱连接', 'inventories'),
+    })
+)
 C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
@@ -336,7 +330,7 @@ C.schema = {
     list('inventories', '元件容器连接', {
         idField(),
         dev('transposer', '连接容器的转运器', 'transposer'),
-        side('side', '容器方向'),
+        direction('side', '容器方向'),
     }),
     list('channels', 'AE下单', {
         idField(),
@@ -347,7 +341,7 @@ C.schema = {
         ),
         dev('buffer', '公共原料子网 ME 控制器', 'buffer'),
         dev('redstone', '接单红石 I/O', 'redstone'),
-        side('gateSide', '红石输出方向'),
+        direction('gateSide', '红石输出方向'),
     }),
     list('beePools', '共享蜂群池', {
         idField(),
@@ -357,19 +351,7 @@ C.schema = {
             num('slot', '末影箱槽位（1–27）', 1, 1, 27),
         }),
     }),
-    list(
-        'arrays',
-        '观测阵列',
-        arrayFields(
-            ref('beePool', '使用的蜂群池', 'beePools'),
-            ref('loadPort', '蜂群装载 ME-IO 端口', 'inventories'),
-            ref('unloadPort', '蜂群回收 ME-IO 端口', 'inventories'),
-            list('beeBoxes', '蜂群箱连接', {
-                num('box', '箱子编号', 1, 1),
-                ref('inventory', '蜂群箱连接', 'inventories'),
-            })
-        )
-    ),
+    list('arrays', '观测阵列', managedArrayFields),
     list('generators', '纠缠装置', {
         dev('address', '纠缠装置', 'generator'),
         ref('feed', '预缓存设备', 'feeds'),
@@ -392,44 +374,24 @@ C.schema = {
     }),
 }
 
-function C.newRecord(fields)
-    local r = {}
+function C.newRecord(fields, r)
+    r = r or {}
     for _, f in ipairs(fields) do
-        r[f.key] = f.kind == 'list' and {} or f.default
+        local key = f.key
+        if r[key] == nil then
+            r[key] = f.kind == 'list' and {} or f.default
+        elseif f.kind == 'list' then
+            assert(type(r[key]) == 'table', f.label .. '必须是列表')
+            for _, child in ipairs(r[key]) do
+                C.newRecord(f.fields, child)
+            end
+        end
     end
     return r
 end
 
 function C.defaults(cfg)
-    cfg = cfg or {}
-    local function fill(fields, value, path)
-        assert(
-            type(value) == 'table',
-            '无法读取配置结构：' .. path .. '；请重新配置'
-        )
-        for _, f in ipairs(fields) do
-            local key = f.key
-            local p = path .. f.label
-            if value[key] == nil then
-                value[key] = f.kind == 'list' and {} or f.default
-            end
-            local v = value[key]
-            if f.kind == 'list' then
-                assert(
-                    type(v) == 'table',
-                    '无法读取配置列表：' .. p .. '；请重新配置'
-                )
-                for _, x in ipairs(v) do
-                    fill(f.fields, x, p .. ' / ')
-                end
-            else
-                local kind = (f.kind == 'choice' or f.kind == 'text') and 'string' or f.kind
-                assert(type(v) == kind, '无法读取配置字段：' .. p .. '；请重新配置')
-            end
-        end
-    end
-    fill(C.schema, cfg, '')
-    return cfg
+    return C.newRecord(C.schema, cfg)
 end
 
 local nativeKinds =
@@ -450,13 +412,6 @@ function C.scan(component, cfg)
     table.sort(devices, function(a, b)
         return a.address < b.address
     end)
-    local fields
-    for _, s in ipairs(C.schema) do
-        if s.key == 'arrays' then
-            fields = s.fields
-            break
-        end
-    end
     local saved, online = {}, {}
     for _, a in ipairs(cfg.arrays) do
         saved[a.address] = true
@@ -465,7 +420,7 @@ function C.scan(component, cfg)
         if C.matches(d, 'assembler') then
             online[d.address] = true
             if not saved[d.address] then
-                local x = C.newRecord(fields)
+                local x = C.newRecord(managedArrayFields)
                 x.address = d.address
                 if not cfg.externalBees and #cfg.beePools == 1 then
                     x.beePool = cfg.beePools[1].id
@@ -576,27 +531,6 @@ function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
     end
-    local function childFields(f)
-        return cfg.externalBees and f.key == 'arrays' and externalArrayFields or f.fields
-    end
-    local function basic(fields, value, path)
-        for _, f in ipairs(fields) do
-            local v = value[f.key]
-            local p = path .. f.label
-            if f.kind == 'list' then
-                assert(type(v) == 'table', p .. '必须是列表')
-                for i, x in ipairs(v) do
-                    basic(childFields(f), x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
-                end
-            elseif f.kind == 'number' then
-                assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
-            elseif f.kind == 'boolean' then
-                assert(type(v) == 'boolean', p .. '未设置')
-            else
-                assert(type(v) == 'string' and v ~= '', p .. '未设置')
-            end
-        end
-    end
     local checked = {}
     for key, value in pairs(cfg) do
         checked[key] = value
@@ -606,9 +540,9 @@ function C.validate(cfg, component, U, progress)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
     local managed = cfg.externalBees and {} or checked.arrays
     local inventoryIds, poolIds = C.bindingIds(managed, cfg.feeds)
-    local function referenced(list, ids)
+    local function referenced(records, ids)
         local result = {}
-        for _, value in ipairs(list) do
+        for _, value in ipairs(records) do
             if ids[value.id] then
                 result[#result + 1] = value
             end
@@ -617,41 +551,95 @@ function C.validate(cfg, component, U, progress)
     end
     checked.inventories = referenced(cfg.inventories, inventoryIds)
     checked.beePools = cfg.externalBees and {} or referenced(cfg.beePools, poolIds)
-    basic(C.schema, checked, '')
-    assert(#cfg.channels == 1, '请配置唯一的公共原料子网')
-    local inv, feeds = U.index(checked.inventories), U.index(cfg.feeds)
-    for _, section in ipairs({ 'inventories', 'channels', 'feeds', 'beePools' }) do
-        local seen = {}
-        for _, x in ipairs(checked[section]) do
-            assert(not seen[x.id], '重复名称：' .. x.id)
-            seen[x.id] = true
+    local devices, count = {}, 0
+    local function device(f, address)
+        local kind = f.source:sub(8)
+        local d = devices[address]
+        if not d then
+            if progress then
+                progress(
+                    '检查设备连接',
+                    f.label
+                        .. ' · '
+                        .. address:sub(1, 12)
+                        .. '；已检查 '
+                        .. count
+                        .. ' 个设备'
+                )
+            end
+            d = {
+                kind = assert(
+                    kinds[address] or component.type(address),
+                    '组件离线：' .. f.label .. ' ' .. address
+                ),
+            }
+            devices[address] = d
+            count = count + 1
+        end
+        if kind == 'assembler' or kind == 'generator' then
+            d.methods = d.methods or component.methods(address)
+            d.name = d.name or d.methods.getName and component.invoke(address, 'getName')
+        elseif kind == 'pattern' or kind == 'buffer' then
+            d.methods = d.methods or component.methods(address)
+        end
+        assert(C.matches(d, kind), '所选组件类型不正确：' .. f.label)
+    end
+    local function visit(fields, value, path)
+        for _, f in ipairs(fields) do
+            local v = value[f.key]
+            local p = path .. f.label
+            if f.kind == 'list' then
+                local children = cfg.externalBees and f.key == 'arrays' and externalArrayFields
+                    or f.fields
+                for i, x in ipairs(v) do
+                    visit(children, x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
+                end
+            elseif f.kind == 'number' then
+                assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
+            elseif f.kind == 'boolean' then
+                assert(type(v) == 'boolean', p .. '未设置')
+            else
+                assert(type(v) == 'string' and v ~= '', p .. '未设置')
+                if component and f.source and f.source:sub(1, 7) == 'device:' then
+                    device(f, v)
+                end
+            end
         end
     end
+    visit(C.schema, checked, '')
+    if progress then
+        progress('检查设备连接', '设备连接检查完成', count, count)
+    end
+    assert(#cfg.channels == 1, '请配置唯一的公共原料子网')
+    local function byId(records)
+        local index = {}
+        for _, x in ipairs(records) do
+            assert(not index[x.id], '重复名称：' .. x.id)
+            index[x.id] = x
+        end
+        return index
+    end
+    local inv, feeds, pools = byId(checked.inventories), byId(cfg.feeds), byId(checked.beePools)
     local nodes, ports, owners, arrays, diodes = {}, {}, {}, {}, {}
+    local function face(p)
+        return p.transposer .. ':' .. p.side
+    end
     local function port(id)
-        local p = assert(inv[id], '未配置 ME-IO 端口连接：' .. tostring(id))
-        local key = p.transposer .. ':' .. p.side
+        local p = assert(inv[id], '未配置 ME-IO 端口连接：' .. id)
+        local key = face(p)
         assert(
             not ports[key],
             'ME-IO 端口重复分配，请检查转运器和端口方向：' .. id .. ' / ' .. key
         )
         ports[key] = true
+        return p
     end
-    local function own(id, slot)
-        local key = id .. ':' .. slot
-        assert(not owners[key], '元件槽位重复：' .. key)
-        owners[key] = true
-    end
-    local function connected(from, to)
-        local a, b = inv[from], inv[to]
-        assert(a and b, '请配置元件容器和 ME-IO 端口')
+    local function connected(a, b)
         assert(
             a.transposer == b.transposer,
             '元件容器和 ME-IO 端口须连接同一个转运器'
         )
-        assert(a.side ~= b.side, '元件容器和 ME-IO 端口不能使用同一方向')
     end
-    local pools = U.index(checked.beePools)
     local boxPools = {}
     for _, p in ipairs(checked.beePools) do
         assert(#p.cells > 0, '蜂群池未登记蜂群元件：' .. p.id)
@@ -662,13 +650,11 @@ function C.validate(cfg, component, U, progress)
             slots[key] = true
         end
     end
-    local patterns = {}
-    for _, c in ipairs(cfg.channels) do
-        assert(#c.patterns > 0, 'AE下单至少选择一个主网样板接口')
-        for _, p in ipairs(c.patterns) do
-            assert(not patterns[p.address], '样板接口重复分配：' .. p.address)
-            patterns[p.address] = true
-        end
+    local channel, patterns = cfg.channels[1], {}
+    assert(#channel.patterns > 0, 'AE下单至少选择一个主网样板接口')
+    for _, p in ipairs(channel.patterns) do
+        assert(not patterns[p.address], '样板接口重复分配：' .. p.address)
+        patterns[p.address] = true
     end
     for _, a in ipairs(checked.arrays) do
         assert(not arrays[a.address], '观测阵列重复分配')
@@ -684,9 +670,8 @@ function C.validate(cfg, component, U, progress)
     for _, a in ipairs(managed) do
         local pool = assert(pools[a.beePool], '请选择使用的蜂群池：' .. a.address)
         local boxes = {}
-        port(a.loadPort)
-        port(a.unloadPort)
-        connected(a.loadPort, a.unloadPort)
+        local load, unload = port(a.loadPort), port(a.unloadPort)
+        connected(load, unload)
         for _, box in ipairs(a.beeBoxes) do
             assert(
                 not boxes[box.box],
@@ -695,22 +680,15 @@ function C.validate(cfg, component, U, progress)
             boxes[box.box] = true
             local container =
                 assert(inv[box.inventory], '未配置蜂群箱连接：' .. box.inventory)
-            local face = container.transposer .. ':' .. container.side
+            local side = face(container)
             local key = a.beePool .. ':' .. box.box
             assert(
-                not boxPools[face] or boxPools[face] == key,
-                '不同蜂群箱不能使用同一转运器的同一方向：' .. face
+                not boxPools[side] or boxPools[side] == key,
+                '不同蜂群箱不能使用同一转运器的同一方向：' .. side
             )
-            for _, c in ipairs(pool.cells) do
-                if c.box == box.box then
-                    if not boxPools[face] then
-                        own(box.inventory, c.slot)
-                    end
-                end
-            end
-            boxPools[face] = key
-            connected(box.inventory, a.loadPort)
-            connected(box.inventory, a.unloadPort)
+            boxPools[side] = key
+            connected(container, load)
+            assert(not ports[side], '蜂群箱与 ME-IO 端口方向冲突：' .. side)
         end
         for _, c in ipairs(pool.cells) do
             assert(
@@ -727,24 +705,23 @@ function C.validate(cfg, component, U, progress)
         )
         band[b.material] = true
     end
-    local gen = {}
+    local gen, assigned = {}, {}
     for _, g in ipairs(cfg.generators) do
         assert(
             feeds[g.feed] and not gen[g.address],
             '纠缠装置重复配置，或未配置对应的预缓存设备'
         )
-        gen[g.address] = g.feed
+        gen[g.address], assigned[g.feed] = true, true
     end
     for _, f in ipairs(cfg.feeds) do
-        port(f.io)
-        local has = false
-        for _, g in ipairs(cfg.generators) do
-            if g.feed == f.id then
-                has = true
-            end
-        end
+        local ioPort = port(f.io)
+        local portFace = face(ioPort)
         assert(
-            has,
+            not boxPools[portFace],
+            '主网流体转运 ME-IO 端口与蜂群箱方向冲突：' .. portFace
+        )
+        assert(
+            assigned[f.id],
             '预缓存设备未关联纠缠装置，请在第 1 页启用纠缠装置：' .. f.id
         )
         local seen = {}
@@ -754,57 +731,14 @@ function C.validate(cfg, component, U, progress)
                 '预缓存流体元件重复配置，或未设置对应流体的预缓存目标'
             )
             seen[c.material] = true
-            connected(c.inventory, f.io)
-            own(c.inventory, c.slot)
-        end
-    end
-    if component then
-        local devices = {}
-        local count = 0
-        local function visit(fields, value)
-            for _, f in ipairs(fields) do
-                if f.kind == 'list' then
-                    for _, x in ipairs(value[f.key]) do
-                        visit(childFields(f), x)
-                    end
-                elseif f.source and f.source:sub(1, 7) == 'device:' then
-                    local a = value[f.key]
-                    local kind = f.source:sub(8)
-                    local d = devices[a]
-                    if not d then
-                        if progress then
-                            progress(
-                                '检查设备连接',
-                                f.label
-                                    .. ' · '
-                                    .. a:sub(1, 12)
-                                    .. '；已检查 '
-                                    .. count
-                                    .. ' 个设备'
-                            )
-                        end
-                        d = {
-                            kind = assert(
-                                kinds[a] or component.type(a),
-                                '组件离线：' .. f.label .. ' ' .. a
-                            ),
-                        }
-                        devices[a] = d
-                        count = count + 1
-                    end
-                    if kind == 'assembler' or kind == 'generator' then
-                        d.methods = d.methods or component.methods(a)
-                        d.name = d.name or d.methods.getName and component.invoke(a, 'getName')
-                    elseif kind == 'pattern' or kind == 'buffer' then
-                        d.methods = d.methods or component.methods(a)
-                    end
-                    assert(C.matches(d, kind), '所选组件类型不正确：' .. f.label)
-                end
-            end
-        end
-        visit(C.schema, checked)
-        if progress then
-            progress('检查设备连接', '设备连接检查完成', count, count)
+            local drive = assert(inv[c.inventory], '未配置流体驱动器：' .. c.inventory)
+            connected(drive, ioPort)
+            local side = face(drive)
+            assert(not boxPools[side], '流体驱动器与蜂群箱方向冲突：' .. side)
+            assert(not ports[side], '流体驱动器与 ME-IO 端口方向冲突：' .. side)
+            local slot = side .. ':' .. c.slot
+            assert(not owners[slot], '元件槽位重复：' .. slot)
+            owners[slot] = true
         end
     end
     return true, checked, kinds
@@ -831,6 +765,7 @@ local phases = {
 function E.new(cfg, state, io, modules)
     local self = setmetatable({
         cfg = cfg,
+        input = cfg.channels[1],
         s = state,
         io = io,
         U = modules.U,
@@ -838,8 +773,7 @@ function E.new(cfg, state, io, modules)
         N = modules.N,
         M = modules.M,
         status = {},
-        catalogs = {},
-        arrays = {},
+        arrays = cfg.arrays,
         errors = {},
         observations = {},
         provided = {},
@@ -848,9 +782,7 @@ function E.new(cfg, state, io, modules)
         nodeCache = {},
         maxParallel = {},
         now = 0,
-        settled = {},
         filterNames = {},
-        filterSlots = {},
         collectAt = {},
         supported = {},
         bands = {},
@@ -875,17 +807,13 @@ function E.new(cfg, state, io, modules)
                 patterns[k] = meta
             end
         end
-        self.saveFailed = true
+        -- A failed write exits the run. Cleanup must not attempt the same write again.
+        self.learnedDirty = nil
         io.save({ patterns = patterns })
-        self.saveFailed, self.learnedDirty = nil, nil
     end
     self.log = modules.Log.new(cfg, io.proxy, self.U)
     for _, b in ipairs(cfg.bands) do
-        for _, m in ipairs(self.M) do
-            if m.source == b.material then
-                self.bands[m.condensate] = true
-            end
-        end
+        self.bands[self.M.byName[b.material].condensate] = true
     end
     if not cfg.externalBees then
         self.beeNodes, self.beeProbes = {}, {}
@@ -895,42 +823,30 @@ function E.new(cfg, state, io, modules)
         for _, pool in ipairs(cfg.beePools) do
             local cells = {}
             for _, c in ipairs(pool.cells) do
-                cells[c.tier] = cells[c.tier] or c
+                cells[c.tier] = (cells[c.tier] or 0) + 1
             end
             self.cells[pool.id] = cells
         end
     end
     self.storage = io.proxy(cfg.storage)
     for _, a in ipairs(cfg.arrays) do
-        if a.enabled then
-            self.arrays[#self.arrays + 1] = a
-            state.arrays[a.address] = { done = 0 }
-            if not cfg.externalBees then
-                self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
-            end
+        state.arrays[a.address] = { done = 0 }
+        if not cfg.externalBees then
+            self.boxes[a.address] = self.U.index(a.beeBoxes, 'box')
         end
     end
     self.byAddress = self.U.index(self.arrays, 'address')
     return self
 end
 
-function E:items(address)
-    local counts = self.I.inventory(self.io.proxy(address).getItemsInNetwork())
-    return counts
+function E:items()
+    return self.I.inventory(self.io.proxy(self.input.buffer).getItemsInNetwork())
 end
 
 function E:startup(stage, detail, done, total)
     if self.io.startup then
         self.io.startup(stage, detail, done, total)
     end
-end
-
-function E:stockRead(refresh)
-    if refresh or self.stockAt ~= self.now then
-        self.stock = self.storage.getStoredCondensate()
-        self.stockAt = self.now
-    end
-    return self.stock
 end
 
 -- OC can return nil and a reason instead of throwing. A setter with no
@@ -943,7 +859,7 @@ end
 
 function E:subscribe(enabled)
     if self.subscribed ~= enabled then
-        checkWrite(self.io.proxy(self.cfg.channels[1].buffer).setItemEventSubscription(enabled))
+        checkWrite(self.io.proxy(self.input.buffer).setItemEventSubscription(enabled))
         self.subscribed = enabled
         if enabled then
             self.inputDirty = true
@@ -952,11 +868,7 @@ function E:subscribe(enabled)
 end
 
 function E:event(name, address)
-    if
-        name == 'network_item_changed'
-        and address == self.cfg.channels[1].buffer
-        and self.subscribed
-    then
+    if name == 'network_item_changed' and address == self.input.buffer and self.subscribed then
         self.inputDirty = true
     end
 end
@@ -970,7 +882,8 @@ function E:worker(w)
     return cached
 end
 
-function E:gate(c, closed)
+function E:gate(closed)
+    local c = self.input
     local locked = self.stopping or closed
     if self.gateOutput ~= locked then
         checkWrite(self.io.proxy(c.redstone).setOutput(c.gateSide, locked and 15 or 0))
@@ -981,7 +894,7 @@ end
 function E:requestStop()
     self.stopping = true
     self.inputDirty = true
-    self:gate(self.cfg.channels[1], true)
+    self:gate(true)
 end
 
 function E:pulse()
@@ -1016,9 +929,11 @@ function E:pause(starting)
         end
     end
     attempt('取消原料子网订阅', self.subscribe, self, false)
-    attempt('锁定下单接口', self.gate, self, self.cfg.channels[1], true)
+    attempt('锁定下单接口', self.gate, self, true)
     for i, a in ipairs(self.arrays) do
-        self:startup('暂停节点取料', a, i - 1, #self.arrays)
+        if starting then
+            self:startup('暂停节点取料', a, i - 1, #self.arrays)
+        end
         if starting and self.idleArrays[a.address] then
             self.held[a.address] = true
         else
@@ -1042,58 +957,31 @@ function E:pause(starting)
     if failure then
         error(failure, 0)
     end
-    if not self.saveFailed then
-        self.save()
-    end
-end
-
-function E:catalogsRead()
-    for _, c in ipairs(self.cfg.channels) do
-        local patterns = {}
-        for index, source in ipairs(c.patterns) do
-            local p = self.io.proxy(source.address)
-            for slot = 1, source.slots do
-                self:startup('读取处理样板', '样板接口 ' .. index, slot - 1, source.slots)
-                local v = p.getInterfacePattern(slot)
-                if v then
-                    patterns[index .. ':' .. slot] = v
-                end
-            end
-            self:startup('读取处理样板', '样板接口 ' .. index, source.slots, source.slots)
-        end
-        self.catalogs[c.id] = self.I.catalog(patterns)
-    end
+    self.save()
 end
 
 function E:check()
-    assert(
-        self.io.proxy(self.cfg.channels[1].buffer).setItemEventSubscription,
-        '公共原料子网 ME 控制器不支持物品变化事件，请检查 OC 版本'
-    )
-    self:catalogsRead()
+    local patterns = {}
+    for index, source in ipairs(self.input.patterns) do
+        local p = self.io.proxy(source.address)
+        local label = '样板接口 ' .. index
+        for slot = 1, source.slots do
+            self:startup('读取处理样板', label, slot - 1, source.slots)
+            patterns[index .. ':' .. slot] = p.getInterfacePattern(slot)
+        end
+        self:startup('读取处理样板', label, source.slots, source.slots)
+    end
+    self.catalog = self.I.catalog(patterns)
     for i, a in ipairs(self.arrays) do
         self:startup('检查观测阵列', a, i - 1, #self.arrays)
-        local d = self.io.proxy(a.diode)
-        assert(d.hasWork() and d.isWorkAllowed(), '请先启动麦克斯韦门：' .. a.address)
-        if not self.cfg.externalBees then
-            for _, id in ipairs({ a.loadPort, a.unloadPort }) do
-                assert(
-                    self.log:size(id) == 12,
-                    '蜂群 ME-IO 端口选择有误，请检查转运器和端口方向：' .. id
-                )
-            end
-        end
+        assert(self.io.proxy(a.diode).hasWork(), '请先启动麦克斯韦门：' .. a.address)
     end
     self:startup('检查约束场', '检查运行状态与凝聚物库存')
-    assert(
-        self.storage.hasWork() and self.storage.isWorkAllowed(),
-        '请先启动约束场并持续供电'
-    )
+    assert(self.storage.hasWork(), '请先启动约束场并持续供电')
     assert(
         self.U.total(self.storage.getStoredCondensate()) <= self.cfg.fieldLimit,
         '凝聚物库存超过设置的场强容量'
     )
-    return true
 end
 
 function E:start(previousCfg)
@@ -1121,10 +1009,10 @@ function E:start(previousCfg)
     self.ready = false
 end
 
-function E:channel(c)
+function E:channel()
     if self.s.admission or #self.s.queue > 0 then
         self:subscribe(false)
-        self:gate(c, true)
+        self:gate(true)
         return
     end
     self:subscribe(true)
@@ -1133,46 +1021,39 @@ function E:channel(c)
     end
     self.inputDirty = false
     self.inputAt = self.now + 10
-    local counts = self:items(c.buffer)
+    local counts = self:items()
     if not next(counts) then
-        self.settled[c.id] = nil
-        self:gate(c, false)
-        self.status[c.id] = self.stopping and '已停止接单' or '等待 AE 下单'
+        self.settledAt = nil
+        self:gate(false)
+        self.status[self.input.id] = self.stopping and '已停止接单' or '等待 AE 下单'
         return
     end
-    self:gate(c, true)
-    if not self.settled[c.id] then
-        self.settled[c.id] = self.now
-        self.inputAt = self.now + 0.25
+    self:gate(true)
+    self.settledAt = self.settledAt or self.now + 0.25
+    if self.now < self.settledAt then
+        self.inputAt = self.settledAt
         return
     end
-    if self.now - self.settled[c.id] < 0.25 then
-        self.inputAt = self.settled[c.id] + 0.25
-        return
-    end
-    local p = self.I.identify(self.catalogs[c.id], counts)
+    local p = self.I.identify(self.catalog, counts)
     if not p then
-        self.status[c.id] = '等待原料到齐'
+        self.status[self.input.id] = '等待原料到齐'
         return
     end
     local count, complete = self.I.receipts(p, counts)
-    if count ~= complete or complete == 0 then
-        self.status[c.id] = '等待原料到齐'
+    if count ~= complete then
+        self.status[self.input.id] = '等待原料到齐'
         return
     end
-    self.s.patterns[p.key] = self.s.patterns[p.key] or { pattern = p }
+    self.s.patterns[p.key] = self.s.patterns[p.key] or {}
     self.s.patterns[p.key].pattern = p
     self.s.queue[1] = { key = p.key, count = count }
-    self.settled[c.id] = nil
+    self.settledAt = nil
     self:subscribe(false)
 end
 
 function E:remaining(s, visit)
     local b = s.batch
-    if not b or not b.granted then
-        return {}
-    end
-    if b.phase == 'return' then
+    if not b or not b.granted or b.phase == 'return' then
         return {}
     end
     if not b.started then
@@ -1192,7 +1073,6 @@ function E:remaining(s, visit)
                 local full = true
                 for k, v in pairs(unit) do
                     local left = v * w.count - (consumed[k] or 0)
-                    assert(left >= 0, '节点报告的凝聚物消耗量超过配方需求')
                     result[k] = (result[k] or 0) + left
                     full = full and left == 0
                 end
@@ -1253,22 +1133,11 @@ function E:resources(force)
                 self.U.add(reserved, remaining)
             end
             -- Publish only a complete ledger; no new grants are issued during this scan.
-            local stock = self:stockRead(force)
-            if not self.reserved then
-                assert(
-                    self.U.total(reserved) <= self.cfg.fieldLimit,
-                    '已开工节点的剩余凝聚物需求超过场强容量'
-                )
-            end
-            self.stock, self.reserved = stock, reserved
+            self.stock, self.reserved = self.storage.getStoredCondensate(), reserved
             self.free = {}
             for k, v in pairs(self.stock) do
                 self.free[k] = math.max(0, v - (self.reserved[k] or 0))
             end
-            assert(
-                self.U.total(self.stock) <= self.cfg.fieldLimit,
-                '凝聚物库存超过场强容量'
-            )
             self.resourcesAt = self.io.time() + 1
             self.resourcesFresh = true
             return true
@@ -1319,17 +1188,13 @@ function E:poolSupports(a, meta)
         self.poolSupport[meta] = checked
     end
     if checked[a.beePool] == nil then
-        local cells = self:beeCells(a)
+        local highest = 0
+        for tier in pairs(self:beeCells(a)) do
+            highest = math.max(highest, tier)
+        end
         local capable = true
         for _, step in ipairs(meta.steps) do
-            local found = false
-            for tier in pairs(cells) do
-                if tier >= step.tier then
-                    found = true
-                    break
-                end
-            end
-            if not found then
+            if step.tier > highest then
                 capable = false
                 break
             end
@@ -1553,10 +1418,9 @@ function E:borrow(a, s, tier)
 end
 
 function E:beeWaiting(a, s)
-    for _, other in ipairs(self.cfg.arrays) do
+    for _, other in ipairs(self.arrays) do
         if other.address ~= a.address and other.beePool == a.beePool then
-            local state = self.s.arrays[other.address]
-            local request = state and state.request
+            local request = self.s.arrays[other.address].request
             if request and s.lease and s.lease[request.tier] then
                 return true
             end
@@ -1594,7 +1458,7 @@ function E:collectOrder(order, idle)
     end
     selected = selected or idle[1]
     if not selected then
-        self.status[self.cfg.channels[1].id] = '等待空闲阵列接收剩余算力奇点原料'
+        self.status[self.input.id] = '等待空闲阵列接收剩余算力奇点原料'
         return
     end
     local s = self.s.arrays[selected.address]
@@ -1626,7 +1490,7 @@ function E:schedule()
         return
     end
     local meta = self.s.patterns[order.key]
-    local idle = {}
+    local idle, nodes = {}, 0
     for _, a in ipairs(self.arrays) do
         local s = self.s.arrays[a.address]
         if
@@ -1636,7 +1500,12 @@ function E:schedule()
             and not self.errors[a.address]
             and self:poolSupports(a, meta)
         then
+            if not meta.pattern.singularity and order.count <= #a.nodes then
+                idle, nodes = { a }, #a.nodes
+                break
+            end
             idle[#idle + 1] = a
+            nodes = nodes + #a.nodes
         end
     end
     if meta.pattern.singularity then
@@ -1644,40 +1513,27 @@ function E:schedule()
         return
     end
     if #idle == 0 then
-        self.status[self.cfg.channels[1].id] = '等待空闲阵列'
+        self.status[self.input.id] = '等待空闲阵列'
         return
     end
-    for _, a in ipairs(idle) do
-        if order.count <= #a.nodes then
-            idle = { a }
-            break
-        end
-    end
-    local chosen, nodes = {}, 0
-    for _, a in ipairs(idle) do
-        chosen[#chosen + 1] = a
-        nodes = nodes + #a.nodes
-        if nodes >= order.count then
-            break
-        end
-    end
     local active = math.min(nodes, order.count)
+    assert(
+        order.count <= active * 2147483647,
+        '单个传送节点的并行数不能超过 2147483647，请拆分订单'
+    )
+    local base, extra = math.floor(order.count / active), order.count % active
     local index = 0
     local members = {}
-    for _, a in ipairs(chosen) do
+    for _, a in ipairs(idle) do
+        if index == active then
+            break
+        end
         local b = { key = order.key, count = 0, workers = {}, phase = 'admit' }
-        for _, n in ipairs(a.nodes) do
-            if index < active then
-                index = index + 1
-                local count = math.floor(order.count / active)
-                    + (index <= order.count % active and 1 or 0)
-                assert(
-                    count <= 2147483647,
-                    '每节点分配份数超过可设置的并行上限，请增加节点或减少单次下单数量'
-                )
-                b.workers[#b.workers + 1] = { address = n.address, count = count }
-                b.count = b.count + count
-            end
+        for i = 1, math.min(#a.nodes, active - index) do
+            index = index + 1
+            local count = base + (index <= extra and 1 or 0)
+            b.workers[i] = { address = a.nodes[i].address, count = count }
+            b.count = b.count + count
         end
         self.s.arrays[a.address].batch = b
         members[#members + 1] = a.address
@@ -1742,7 +1598,7 @@ function E:admissionTick()
     local remaining = queued
             and self.U.scale(self.s.patterns[queued.key].pattern.inputs, queued.count)
         or {}
-    if not self.U.equal(self:items(self.cfg.channels[1].buffer), remaining) then
+    if not self.U.equal(self:items(), remaining) then
         if self.cfg.intakeTimeout > 0 then
             admission.checkAt = admission.checkAt or self.io.time() + self.cfg.intakeTimeout
             if self.now >= admission.checkAt then
@@ -1760,13 +1616,19 @@ function E:admissionTick()
             end
         end
     end
-    local ready = false
+    -- All newly admitted workers share one pattern, including a partial singularity order.
+    local ready, checked = false, false
     for _, id in ipairs(admission.members) do
         local b = self.s.arrays[id].batch
         b.intakeCheck = nil
         for _, w in ipairs(b.workers) do
-            self:recipe(b, w)
-            w.accepted = true
+            if not w.accepted then
+                if not checked then
+                    self:recipe(b, w)
+                    checked = true
+                end
+                w.accepted = true
+            end
         end
         b.reserve = self.U.scale(self.s.patterns[b.key].unit, b.count)
         b.phase = 'wait'
@@ -1782,8 +1644,7 @@ function E:admissionTick()
         end
     end
     self.s.admission = nil
-    self.status[self.cfg.channels[1].id] = queued and '算力奇点还有原料待领取'
-        or '本单已取完'
+    self.status[self.input.id] = queued and '算力奇点还有原料待领取' or '本单已取完'
     self.resourcesAt = nil
     self.save()
     return ready
@@ -1801,7 +1662,7 @@ function E:recipe(b, w)
         own.unit, own.steps = unit, self.N.steps(n.getRecipeSteps())
         self.learnedDirty = true
     end
-    if w.key then
+    if w.key and w.key ~= b.key then
         local base = self.s.patterns[b.key]
         assert(
             self.U.equal(base.unit, own.unit) and self.U.equal(base.steps, own.steps),
@@ -1819,13 +1680,15 @@ function E:filters(a, unit)
         return
     end
     local d = self.io.proxy(a.diode)
-    local slots = self.filterSlots[a.address] or d.getCondensateFilterCount()
-    self.filterSlots[a.address] = slots
-    assert(#names <= slots, '麦克斯韦门过滤槽不足')
     local before = self.filterNames[a.address] or d.getCondensateFilters()
-    for i = 1, slots do
-        if before[i] ~= names[i] then
-            d.setCondensateFilterAt(i, names[i])
+    for i, name in ipairs(names) do
+        if before[i] ~= name then
+            d.setCondensateFilterAt(i, name)
+        end
+    end
+    for i in pairs(before) do
+        if not names[i] then
+            d.setCondensateFilterAt(i, nil)
         end
     end
     self.filterNames[a.address] = names
@@ -1930,6 +1793,7 @@ function E:bees(a, s, want)
     end
     self.provided[a.address] = current
     s.bee = nil
+    self.status[a.address] = nil
     if not b.loading and want then
         return self:bees(a, s, want)
     end
@@ -2035,8 +1899,7 @@ function E:recover(a, s)
     end
 end
 
--- Read both limits directly on first use. Older drivers without getParameters
--- still initialize both limits as before.
+-- Read both limits on first use, then reuse the last maximum until it changes.
 function E:parallel(w)
     local maximum = self.maxParallel[w.address]
     if maximum == w.count then
@@ -2045,7 +1908,7 @@ function E:parallel(w)
     local node = self.io.proxy(w.address)
     local minimum = 1
     if not maximum then
-        local params = node.getParameters and assert(node.getParameters()) or {}
+        local params = assert(node.getParameters())
         minimum, maximum = params.minParallel, params.maxParallel
     end
     if minimum ~= 1 then
@@ -2130,11 +1993,7 @@ function E:array(a)
             -- The last changed node confirms the ordered OC queue has caught up.
             if b.lastWrite then
                 local node = self.io.proxy(b.lastWrite.address)
-                local params = node.getParameters and assert(node.getParameters())
-                    or {
-                        minParallel = node.getMinParallel(),
-                        maxParallel = node.getMaxParallel(),
-                    }
+                local params = assert(node.getParameters())
                 if params.maxParallel ~= b.lastWrite.count or params.minParallel ~= 1 then
                     return
                 end
@@ -2272,7 +2131,7 @@ function E:drain()
             return false
         end
     end
-    if next(self:items(self.cfg.channels[1].buffer)) then
+    if next(self:items()) then
         return false
     end
     for _, a in ipairs(self.arrays) do
@@ -2293,9 +2152,6 @@ function E:arrayTick(a)
     if not self.errors[a.address] then
         local ok, err = pcall(self.array, self, a)
         if not ok then
-            if self.saveFailed then
-                error(err, 0)
-            end
             self.errors[a.address] = err
             self.held[a.address] = nil
             self:hold(a)
@@ -2368,20 +2224,14 @@ function E:tick()
         return
     end
     self:collections()
-    for _, c in ipairs(self.cfg.channels) do
-        if not self.errors[c.id] then
-            local ok, err = pcall(self.channel, self, c)
-            if not ok then
-                if self.saveFailed then
-                    error(err, 0)
-                end
-                self.errors[c.id] = err
-                self:gate(c, true)
-            end
+    if not self.errors[self.input.id] then
+        local ok, err = pcall(self.channel, self)
+        if ok then
+            self:schedule()
+        else
+            self.errors[self.input.id] = err
+            self:gate(true)
         end
-    end
-    if not self.errors[self.cfg.channels[1].id] then
-        self:schedule()
     end
     self.processing = false
     -- Service active arrays first. Arrays needing no parameter writes can open in the same pass.
@@ -2432,7 +2282,7 @@ local sides = { '下', '上', '北', '南', '西', '东' }
 local fluidLabels =
     { enabled = '启用预缓存', low = '库存下限 L', high = '预缓存目标 L' }
 local function find(list, key, value)
-    for i, x in ipairs(list or {}) do
+    for i, x in ipairs(list) do
         if x[key] == value then
             return x, i
         end
@@ -2519,22 +2369,20 @@ end
 
 function F:record(section)
     local r = self.ui.C.newRecord(self.schema[section].fields)
-    if r.id then
-        r.id = unique(
-            self.cfg[section],
-            ({ channels = '公共原料子网', beePools = '蜂群池' })[section] .. '-'
-        )
-    end
-    self.cfg[section][#self.cfg[section] + 1] = r
+    local list = self.cfg[section]
+    list[#list + 1] = r
     if section == 'beePools' then
+        r.id = unique(list, '蜂群池-')
         r.boxes = { 1 }
-    end
-    if section == 'beePools' and #self.cfg.beePools == 1 then
-        for _, a in ipairs(self.cfg.arrays) do
-            if a.beePool == '' then
-                a.beePool = r.id
+        if #list == 1 then
+            for _, a in ipairs(self.cfg.arrays) do
+                if a.beePool == '' then
+                    a.beePool = r.id
+                end
             end
         end
+    else
+        r.id = '公共原料子网-1'
     end
     return r
 end
@@ -2547,34 +2395,14 @@ function F:removeUnusedInventory(id)
     if not id then
         return
     end
-    for _, a in ipairs(self.cfg.arrays) do
-        if a.loadPort == id or a.unloadPort == id then
-            return
-        end
-        for _, b in ipairs(a.beeBoxes) do
-            if b.inventory == id then
-                return
-            end
-        end
-    end
-    for _, f in ipairs(self.cfg.feeds) do
-        if f.io == id then
-            return
-        end
-        for _, c in ipairs(f.cells) do
-            if c.inventory == id then
-                return
-            end
-        end
+    local used = self.ui.C.bindingIds(self.cfg.arrays, self.cfg.feeds)
+    if used[id] then
+        return
     end
     local _, i = find(self.cfg.inventories, 'id', id)
     if i then
         table.remove(self.cfg.inventories, i)
     end
-end
-
-function F:position(inv, transposer, side)
-    inv.transposer, inv.side = transposer, side
 end
 
 function F:newInventory(prefix)
@@ -2597,15 +2425,11 @@ end
 function F:beeBox(a, number, create)
     local b = find(a.beeBoxes, 'box', number)
     if not b and create then
-        local port = self:beePort(a, 'load')
         local inv = self:newInventory('蜂群箱')
-        if port then
-            inv.transposer = port.transposer
-        end
+        inv.transposer = self:beePort(a, 'load', true).transposer
+        self:beePort(a, 'unload', true)
         b = { box = number, inventory = inv.id }
         a.beeBoxes[#a.beeBoxes + 1] = b
-        self:beePort(a, 'load', true)
-        self:beePort(a, 'unload', true)
     end
     return b
 end
@@ -2645,40 +2469,27 @@ function F:feeds()
     return #self.cfg.feeds > 0 and self.cfg.feeds or { self.feedDraft }
 end
 
-function F:at(transposer, side)
-    if transposer ~= '' then
-        -- A former bee connection can now share this address. Keep its saved binding separate.
-        local feedIds = self.cfg.externalBees and self.ui.C.bindingIds({}, self.cfg.feeds)
-        for _, inv in ipairs(self.cfg.inventories) do
-            if
-                inv.transposer == transposer
-                and inv.side == side
-                and (not feedIds or feedIds[inv.id])
-            then
-                return inv
-            end
-        end
-    end
-end
-
-function F:fluidPosition(material)
-    for i, m in ipairs(self.ui.M) do
-        if m.source == material then
-            return math.floor((i - 1) / 10) + 1, (i - 1) % 10 + 1
+function F:driveAt(feed, side)
+    for _, cell in ipairs(feed.cells) do
+        local drive = self:inventory(cell.inventory)
+        if drive and drive.side == side then
+            return drive
         end
     end
 end
 
 function F:placeFeedCell(feed, cell)
-    local drive, slot = self:fluidPosition(cell.material)
+    local m = self.ui.M.byName[cell.material]
     local port = self:feedPort(feed, true)
-    local side = feed['drive' .. drive .. 'Side']
+    local side = feed['drive' .. m.drive .. 'Side']
     local old = cell.inventory
-    local inv = self:at(port.transposer, side) or self:newInventory('流体驱动器')
+    local inv = self:driveAt(feed, side) or self:newInventory('流体驱动器')
     inv.transposer, inv.side = port.transposer, side
     cell.inventory = inv.id
-    cell.slot = slot
-    self:removeUnusedInventory(old)
+    cell.slot = m.slot
+    if old ~= inv.id then
+        self:removeUnusedInventory(old)
+    end
 end
 
 function F:feedCell(feed, material, enabled)
@@ -2741,29 +2552,6 @@ function F:openTab(tab)
     self.selected = {}
 end
 
-function F:field(label, target, key, kind, source, lo, hi)
-    local section = ({ pool = 'beePools', array = 'arrays' })[(self:object() or {}).kind]
-    return {
-        label = label,
-        kind = kind or 'text',
-        source = source,
-        lo = lo or 0,
-        hi = hi or 9007199254740991,
-        default = key == 'name' and section and self.ui:recordName(self.cfg, section, target)
-            or nil,
-        get = function()
-            return target[key]
-        end,
-        set = function(v)
-            if key == 'name' and v == '' then
-                target[key] = nil
-            else
-                target[key] = v
-            end
-        end,
-    }
-end
-
 function F:form(fluidIndex)
     local o = self:object()
     local rows = {}
@@ -2776,28 +2564,37 @@ function F:form(fluidIndex)
     end
     local function add(f)
         f.index = #rows + 1
-        rows[#rows + 1] = f
-        return f
+        rows[f.index] = f
     end
     local function title(t)
         add({ kind = 'heading', label = t })
     end
     local function field(label, target, key, kind, source, lo, hi)
-        return add(self:field(label, target, key, kind, source, lo, hi))
+        local section = key == 'name' and (o.kind == 'pool' and 'beePools' or 'arrays')
+        add({
+            label = label,
+            kind = kind,
+            source = source,
+            lo = lo or 0,
+            hi = hi or 9007199254740991,
+            default = section and self.ui:recordName(self.cfg, section, target),
+            get = function()
+                return target[key]
+            end,
+            set = function(v)
+                if key == 'name' and v == '' then
+                    target[key] = nil
+                else
+                    target[key] = v
+                end
+            end,
+        })
     end
     local function action(label, run)
         add({ kind = 'action', label = label, run = run })
     end
-    local function virtual(label, kind, get, set, source, lo, hi)
-        return add({
-            label = label,
-            kind = kind,
-            get = get,
-            set = set,
-            source = source,
-            lo = lo or 0,
-            hi = hi or 9007199254740991,
-        })
+    local function virtual(label, kind, get, set, source)
+        add({ label = label, kind = kind, get = get, set = set, source = source })
     end
     if o.kind == 'field' then
         field('约束场设备', x, 'storage', 'choice', 'device:bec_storage')
@@ -2887,24 +2684,10 @@ function F:form(fluidIndex)
             end
         )
         title('全局加工设置（所有阵列共用）')
-        field(
-            '算力奇点等待阈值（秒）',
-            self.cfg,
-            'singularityWait',
-            'number',
-            nil,
-            1,
-            2147483647
-        )
-        field(
-            '取料超时定位（秒，0 关闭）',
-            self.cfg,
-            'intakeTimeout',
-            'number',
-            nil,
-            0,
-            2147483647
-        )
+        for _, key in ipairs({ 'singularityWait', 'intakeTimeout' }) do
+            local spec = self.schema[key]
+            field(spec.label, self.cfg, key, spec.kind, nil, spec.lo, spec.hi)
+        end
         if self.cfg.externalBees then
             return rows
         end
@@ -2982,8 +2765,7 @@ function F:form(fluidIndex)
             local p = self:feedPort(x)
             return p and p.transposer or ''
         end, function(v)
-            local p = self:feedPort(x, true)
-            self:position(p, v, p.side)
+            self:feedPort(x, true).transposer = v
             for _, cell in ipairs(x.cells) do
                 self:inventory(cell.inventory).transposer = v
             end
@@ -2992,8 +2774,7 @@ function F:form(fluidIndex)
             local p = self:feedPort(x)
             return p and p.side or 0
         end, function(v)
-            local p = self:feedPort(x, true)
-            self:position(p, p.transposer, v)
+            self:feedPort(x, true).side = v
         end)
         for drive = 1, 2 do
             local key = 'drive' .. drive .. 'Side'
@@ -3006,7 +2787,7 @@ function F:form(fluidIndex)
                 function(v)
                     x[key] = v
                     for _, cell in ipairs(x.cells) do
-                        if self:fluidPosition(cell.material) == drive then
+                        if self.ui.M.byName[cell.material].drive == drive then
                             self:placeFeedCell(x, cell)
                         end
                     end
@@ -3016,6 +2797,26 @@ function F:form(fluidIndex)
         title('按流体表顺序放置：第一台 1～10，第二台 1～9')
     end
     return rows
+end
+
+-- Keep the order and settings of existing bindings, then append new selections.
+local function selectedBindings(previous, values, slots)
+    local want, result = {}, {}
+    for _, v in ipairs(values) do
+        want[v] = true
+    end
+    for _, item in ipairs(previous) do
+        if want[item.address] then
+            result[#result + 1] = item
+            want[item.address] = nil
+        end
+    end
+    for _, v in ipairs(values) do
+        if want[v] then
+            result[#result + 1] = { address = v, slots = slots }
+        end
+    end
+    return result
 end
 
 function F:nodePicker(a)
@@ -3051,23 +2852,7 @@ function F:nodePicker(a)
         end,
         apply = function(values)
             assert(#values <= 16, '每台阵列最多关联 16 个传送节点')
-            local want = {}
-            for _, v in ipairs(values) do
-                want[v] = true
-            end
-            local result = {}
-            for _, n in ipairs(a.nodes) do
-                if want[n.address] then
-                    result[#result + 1] = n
-                    want[n.address] = nil
-                end
-            end
-            for _, v in ipairs(values) do
-                if want[v] then
-                    result[#result + 1] = { address = v }
-                end
-            end
-            a.nodes = result
+            a.nodes = selectedBindings(a.nodes, values)
         end,
     }
 end
@@ -3163,28 +2948,12 @@ function F:patternPicker(c)
             self:patternPicker(c)
         end,
         apply = function(values)
-            local want = {}
-            for _, v in ipairs(values) do
-                want[v] = true
-            end
-            local result = {}
-            for _, p in ipairs(c.patterns) do
-                if want[p.address] then
-                    result[#result + 1] = p
-                    want[p.address] = nil
-                end
-            end
-            for _, v in ipairs(values) do
-                if want[v] then
-                    result[#result + 1] = { address = v, slots = 36 }
-                end
-            end
-            c.patterns = result
+            c.patterns = selectedBindings(c.patterns, values, 36)
         end,
     }
 end
-function F:fluidField(index, key, rows)
-    for _, f in ipairs(rows or self:form(index)) do
+function F:fluidField(index, key)
+    for _, f in ipairs(self:form(index)) do
         if f.label == fluidLabels[key] then
             f.fluid = index
             f.key = key
@@ -3251,9 +3020,7 @@ function F:activate(f, button)
             reopen = function()
                 self:activate(f)
             end,
-            choose = function(v)
-                f.set(v)
-            end,
+            choose = f.set,
         }
     elseif f.kind ~= 'heading' then
         self:begin(f)
@@ -3454,11 +3221,10 @@ function F:act(action, button)
             self:changed()
             return
         end
-        local section = o.kind == 'pool' and 'beePools'
-        if section then
-            for i, v in ipairs(self.cfg[section]) do
+        if o.kind == 'pool' then
+            for i, v in ipairs(self.cfg.beePools) do
                 if v == o.value then
-                    table.remove(self.cfg[section], i)
+                    table.remove(self.cfg.beePools, i)
                     break
                 end
             end
@@ -3638,7 +3404,7 @@ function F:value(f)
         return v and '是' or '否'
     end
     if f.kind == 'side' then
-        return tostring(v) .. ' ' .. (sides[(v or 0) + 1] or '')
+        return v .. ' ' .. sides[v + 1]
     end
     if f.kind == 'choice' and f.source and not f.source:match('^device:') then
         return self.ui:recordName(self.cfg, f.source, v)
@@ -3735,19 +3501,20 @@ function F:drawFluids(x, width, b)
     for index = first, math.min(#self.fluidRows, first + per - 1) do
         local row = self.fluidRows[index]
         local y = b.top + 1 + index - first
-        local fields = self:form(index)
+        local m = ui.M[index]
+        local enabled = find(self.cfg.bands, 'material', row.material)
+        local values = {
+            enabled and '启用' or '关闭',
+            m.short,
+            short(row.low),
+            short(row.high),
+            m.drive .. '/' .. m.slot,
+        }
         for col, key in ipairs(keys) do
-            local f = key ~= 'name' and self:fluidField(index, key, fields)
-            local value = key == 'name' and ui.M.name(row.material, true) or '--'
+            local value = values[col]
             if key == 'position' then
-                local drive, slot = self:fluidPosition(row.material)
-                value = drive .. '/' .. slot
-            end
-            if f then
-                local v = f.get()
-                value = (key == 'low' or key == 'high') and short(v) or (v and '启用' or '关闭')
-            end
-            if key == 'name' or f then
+                ui:put(positions[key], y, value, widths[col], ink.dim)
+            else
                 local selected = index == self.fluidIndex and key == self.fluidKey
                 ui:control(
                     'fluid:' .. index .. ':' .. key,
@@ -3763,12 +3530,10 @@ function F:drawFluids(x, width, b)
                         y,
                         value,
                         widths[col],
-                        f.get() and ink.green or ink.dim,
+                        enabled and ink.green or ink.dim,
                         ink.panel
                     )
                 end
-            else
-                ui:put(positions[key], y, value, widths[col], ink.dim)
             end
         end
     end
@@ -3797,10 +3562,7 @@ function F:drawFluids(x, width, b)
                 { '10M', 1e7 },
                 { '100M', 1e8 },
                 { '1G', 1e9 },
-                {
-                    '10G',
-                    1e10,
-                },
+                { '10G', 1e10 },
             }) do
                 ui:control(
                     'fluid-preset:' .. ui.exact(preset[2]),
@@ -4123,10 +3885,6 @@ function G.new(gpu, event, unicode, config, materials)
         w, h = gpu.getResolution()
     end
     self.w, self.h = w, h
-    assert(
-        self.w >= 80 and self.h >= 25,
-        '中文配置需要至少 80×25 分辨率，请使用二级或三级显卡与屏幕'
-    )
     return self
 end
 
@@ -4326,31 +4084,37 @@ function G:paint()
     end
 end
 
+local sectionLabels = {
+    arrays = '观测阵列',
+    beePools = '蜂群池',
+    feeds = '预缓存设备',
+}
+
 function G:recordName(cfg, section, value)
     local key = type(value) == 'table' and (value.id or value.address) or value
-    for i, r in ipairs(cfg[section] or {}) do
+    for i, r in ipairs(cfg[section]) do
         if r == value or key and (r.id == key or r.address == key) then
             if r.name and r.name ~= '' then
                 return r.name
             end
-            if section == 'channels' and #cfg[section] == 1 then
+            if section == 'channels' then
                 return '公共原料子网'
             end
             if section == 'feeds' and #cfg[section] == 1 then
                 return '预缓存设备'
             end
-            local names = {
-                arrays = '观测阵列',
-                beePools = '蜂群池',
-                channels = '接收子网',
-                feeds = '预缓存设备',
-                inventories = '元件容器连接',
-            }
-            return (names[section] or '配置') .. ' ' .. i
+            return sectionLabels[section] .. ' ' .. i
         end
     end
     return '未选择'
 end
+
+local deviceLabels = {
+    me_controller = 'ME 控制器',
+    transposer = '转运器',
+    redstone = '红石 I/O',
+    bec_storage = '约束场',
+}
 
 function G:choices(f, cfg, devices)
     local rows = {}
@@ -4358,29 +4122,9 @@ function G:choices(f, cfg, devices)
         local kind = f.source:sub(8)
         for _, d in ipairs(devices) do
             if (kind ~= 'buffer' or d.kind == 'me_controller') and self.C.matches(d, kind) then
-                local names = {
-                    me_controller = 'ME 控制器',
-                    me_interface = 'ME 接口',
-                    transposer = '转运器',
-                    redstone = '红石 I/O',
-                    bec_storage = '约束场',
-                    bec_diode = '麦克斯韦门',
-                    bec_io_node = '传送节点',
-                }
-                local machines = {
-                    ['multi.bec.assembler'] = '观测阵列',
-                    ['multi.bec.generator'] = '纠缠装置',
-                }
-                local detail = names[d.kind] or machines[d.name] or d.name or d.kind
-                for _, a in ipairs(cfg.arrays) do
-                    if a.diode == d.address then
-                        detail = detail .. ' / ' .. self:recordName(cfg, 'arrays', a)
-                    end
-                end
-                for _, c in ipairs(cfg.channels) do
-                    if c.buffer == d.address then
-                        detail = detail .. ' / ' .. self:recordName(cfg, 'channels', c)
-                    end
+                local detail = deviceLabels[d.kind]
+                if kind == 'buffer' and cfg.channels[1].buffer == d.address then
+                    detail = detail .. ' / ' .. self:recordName(cfg, 'channels', cfg.channels[1])
                 end
                 rows[#rows + 1] = { label = d.address, value = d.address, detail = detail }
             end
@@ -4437,17 +4181,14 @@ local function phase(e, b, s)
         local i = b.intakeCheck.first
         return i and '节点 #' .. i .. ' 取料异常' or '已取料，等待整单确认'
     end
-    if not e.cfg.externalBees and s and s.bee then
+    if not e.cfg.externalBees and s.bee then
         return (s.bee.loading and '装载 T' or '回收 T') .. s.bee.tier .. ' 蜂群'
     end
-    if not e.cfg.externalBees and s and s.request then
+    if not e.cfg.externalBees and s.request then
         return '等待 T' .. s.request.tier .. ' 蜂群'
     end
     if b.phase == 'wait' and not b.granted then
-        local demand = 0
-        for _, required in pairs(b.reserve or {}) do
-            demand = demand + required
-        end
+        local demand = e.U.total(b.reserve)
         if demand > e.cfg.fieldLimit then
             return '场强容量不足',
                 string.format(
@@ -4459,10 +4200,8 @@ local function phase(e, b, s)
         if not e.free or e.resourceScan then
             return '核对凝聚物库存'
         end
-        for id, required in pairs(b.reserve or {}) do
-            if required > (e.free[id] or 0) then
-                return '等待凝聚物'
-            end
+        if not e.U.fits(e.free, b.reserve) then
+            return '等待凝聚物'
         end
         if not e.resourcesFresh then
             return '核对凝聚物库存'
@@ -4495,23 +4234,14 @@ end
 
 function G:beeWait(e, a)
     local s = e.s.arrays[a.address]
-    local request = s and s.request
+    local request = s.request
     if not request then
         return
     end
-    local count, owners = 0, {}
-    for _, pool in ipairs(e.cfg.beePools) do
-        if pool.id == a.beePool then
-            for _, cell in ipairs(pool.cells) do
-                if cell.tier == request.tier then
-                    count = count + 1
-                end
-            end
-        end
-    end
+    local count, owners = e.cells[a.beePool][request.tier], {}
     for _, other in ipairs(e.arrays) do
         local state = e.s.arrays[other.address]
-        if other.beePool == a.beePool and state and state.lease and state.lease[request.tier] then
+        if other.beePool == a.beePool and state.lease and state.lease[request.tier] then
             owners[#owners + 1] = self:recordName(e.cfg, 'arrays', other)
         end
     end
@@ -4548,17 +4278,12 @@ function G:runtime(e, refill)
         self:button(action[1], actionX, 1, action[2])
         actionX = actionX + self.u.wlen(action[2]) + 4
     end
-    local total, active, done = 0, 0, 0
-    for _, n in pairs(e.stock or {}) do
-        total = total + n
-    end
+    local total, active, done = e.U.total(e.stock), 0, 0
     for _, a in ipairs(e.arrays) do
         local s = e.s.arrays[a.address]
-        if s then
-            done = done + (s.done or 0)
-            if s.batch then
-                active = active + 1
-            end
+        done = done + s.done
+        if s.batch then
+            active = active + 1
         end
     end
     local warning = self:intakeWarning(e)
@@ -4568,8 +4293,7 @@ function G:runtime(e, refill)
         warning
             or e.stopping and e.cfg.externalBees and '正在完成已接订单，可按 Ctrl+C 立即暂停'
             or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
-            or e.ready and ''
-            or '等待约束场完成当前周期',
+            or '',
         w - 3,
         warning and ink.amber or ink.green
     )
@@ -4592,7 +4316,7 @@ function G:runtime(e, refill)
     self:put(
         2,
         4,
-        '库存 ' .. amount(e.stock and total) .. ' / ' .. amount(e.cfg.fieldLimit) .. ' L',
+        '库存 ' .. amount(total) .. ' / ' .. amount(e.cfg.fieldLimit) .. ' L',
         w - 3,
         ink.cyan
     )
@@ -4602,31 +4326,26 @@ function G:runtime(e, refill)
         self:button('tab:' .. i, 2 + (i - 1) * 12, 6, label, self.tab == i)
     end
     self:put(40, 6, '~ 为约数', w - 41, ink.dim)
-    local fluids, known = {}, {}
-    for _, b in ipairs(e.cfg.bands) do
-        for _, m in ipairs(e.M) do
-            if b.material == m.source then
-                fluids[#fluids + 1] = { id = m.condensate, band = b }
-                known[m.condensate] = true
+    local list, precaching = e.arrays
+    if self.tab == 1 then
+        list, precaching = {}, {}
+        local known, extras = {}, {}
+        for _, b in ipairs(e.cfg.bands) do
+            local id = e.M.byName[b.material].condensate
+            list[#list + 1] = { id = id, band = b }
+            known[id] = true
+        end
+        for id in pairs(e.stock) do
+            if not known[id] then
+                extras[#extras + 1] = id
             end
         end
-    end
-    local extras = {}
-    for id in pairs(e.stock or {}) do
-        if not known[id] then
-            extras[#extras + 1] = id
+        table.sort(extras)
+        for _, id in ipairs(extras) do
+            list[#list + 1] = { id = id }
         end
-    end
-    table.sort(extras)
-    for _, id in ipairs(extras) do
-        fluids[#fluids + 1] = { id = id }
-    end
-    local channels = {}
-    local precaching = {}
-    local refillState = refill and refill.s
-    for _, f in ipairs(e.cfg.feeds) do
-        local s = refillState and refillState.feeds[f.id]
-        if s then
+        for _, f in ipairs(e.cfg.feeds) do
+            local s = refill.s.feeds[f.id]
             for i in pairs(s.pending) do
                 precaching[f.cells[i].material] = true
             end
@@ -4634,116 +4353,126 @@ function G:runtime(e, refill)
                 precaching[f.cells[s.loading.index].material] = true
             end
         end
-    end
-    for _, c in ipairs(e.cfg.channels) do
-        channels[#channels + 1] = {
-            label = '接单：' .. self:recordName(e.cfg, 'channels', c),
-            status = warning and '取料超时，仍锁定下单接口'
-                or e.s.admission and '本单取料中，已锁定下单接口'
-                or e.status[c.id]
-                or '等待',
-            error = e.errors[c.id],
+    elseif self.tab == 3 then
+        local c = e.cfg.channels[1]
+        list = {
+            {
+                label = '接单：' .. self:recordName(e.cfg, 'channels', c),
+                status = warning and '取料超时，仍锁定下单接口'
+                    or e.s.admission and '本单取料中，已锁定下单接口'
+                    or e.status[c.id]
+                    or '等待',
+                error = e.errors[c.id],
+            },
         }
+        for _, f in ipairs(e.cfg.feeds) do
+            list[#list + 1] = {
+                label = '预缓存纠缠流体：' .. self:recordName(e.cfg, 'feeds', f),
+                status = refill.detail[f.id] or '等待',
+            }
+        end
     end
-    for _, f in ipairs(e.cfg.feeds) do
-        channels[#channels + 1] = {
-            label = '预缓存纠缠流体：' .. self:recordName(e.cfg, 'feeds', f),
-            status = refill and refill.detail[f.id] or '等待',
-        }
-    end
-    local list = self.tab == 1 and fluids or self.tab == 2 and e.arrays or channels
     self.count = #list
     self.perPage = math.max(1, h - 18)
-    local selected = math.max(1, math.min(self.selected[self.tab], math.max(1, #list)))
+    local selected = math.max(1, math.min(self.selected[self.tab], #list))
     self.selected[self.tab] = selected
     if self.tab == 2 then
         self.arrayIndex = selected
     end
-    self.arrayIndex = math.max(1, math.min(self.arrayIndex, math.max(1, #e.arrays)))
+    self.arrayIndex = math.min(self.arrayIndex, #e.arrays)
     local wide = w >= 120
     local left = wide and w - 49 or w - 2
-    local page = math.floor((selected - 1) / self.perPage)
-    local first = page * self.perPage + 1
-    self:put(
-        2,
-        8,
-        self.tab == 1 and '凝聚态简称 / L'
-            or self.tab == 2 and '观测阵列 / 当前批次'
-            or 'AE下单 / 状态',
-        left,
-        ink.dim
-    )
-    if self.tab == 1 then
-        self:put(left - 38, 8, '现存', 12, ink.dim)
-        self:put(left - 25, 8, '预缓存目标', 12, ink.dim)
-        self:put(left - 12, 8, '状态', 12, ink.dim)
-    end
-    for i = first, math.min(#list, first + self.perPage - 1) do
-        local y = 9 + i - first
-        local bg = i == selected and ink.selected or ink.bg
-        local r = list[i]
-        self:put(2, y, string.rep(' ', left), left, ink.text, bg)
-        self.hits[#self.hits + 1] = { id = 'row:' .. i, x = 2, y = y, w = left }
-        local prefix = i == selected and '> ' or '  '
+    local onlyNodes = not wide and self.tab == 2 and self.nodeOnly
+    if not onlyNodes then
+        local page = math.floor((selected - 1) / self.perPage)
+        local first = page * self.perPage + 1
+        self:put(
+            2,
+            8,
+            self.tab == 1 and '凝聚态简称 / L'
+                or self.tab == 2 and '观测阵列 / 当前批次'
+                or 'AE下单 / 状态',
+            left,
+            ink.dim
+        )
         if self.tab == 1 then
-            local have = e.stock and (e.stock[r.id] or 0)
-            local reserve = (e.reserved or {})[r.id] or 0
-            local status = not have and '待读取'
-                or have < reserve and '库存不足'
-                or r.band and precaching[r.band.material] and '正在预缓存'
-                or r.band and (have - reserve <= r.band.low or refillState and refillState.active[r.band.material]) and '等待预缓存'
-                or '充足'
-            self:put(2, y, prefix .. e.M.name(r.id, true), left - 42, ink.text, bg)
-            self:put(left - 38, y, amount(have), 12, ink.cyan, bg)
-            self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
-            self:put(left - 12, y, status, 12, status == '充足' and ink.green or ink.amber, bg)
-        elseif self.tab == 2 then
-            local s = e.s.arrays[r.address]
-            local b = s and s.batch
-            local label = e.errors[r.address] and '已暂停'
-                or b and phase(e, b, s)
-                or e.status[r.address]
-                or '空闲'
-            self:put(2, y, prefix .. self:recordName(e.cfg, 'arrays', r), 19, ink.cyan, bg)
-            self:put(
-                22,
-                y,
-                label
-                    .. (
-                        b
-                            and ' ×' .. b.count .. ' ' .. (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
-                        or ''
-                    ),
-                left - 20,
-                e.errors[r.address] and ink.red
-                    or b and b.intakeCheck and b.intakeCheck.first and ink.amber
-                    or ink.text,
-                bg
-            )
-        else
-            self:put(
-                2,
-                y,
-                prefix .. r.label .. '  ' .. (r.error and '已暂停' or r.status),
-                left,
-                r.error and ink.red or ink.text,
-                bg
-            )
+            self:put(left - 38, 8, '现存', 12, ink.dim)
+            self:put(left - 25, 8, '预缓存目标', 12, ink.dim)
+            self:put(left - 12, 8, '状态', 12, ink.dim)
         end
+        for i = first, math.min(#list, first + self.perPage - 1) do
+            local y = 9 + i - first
+            local bg = i == selected and ink.selected or ink.bg
+            local r = list[i]
+            self:put(2, y, string.rep(' ', left), left, ink.text, bg)
+            self.hits[#self.hits + 1] = { id = 'row:' .. i, x = 2, y = y, w = left }
+            local prefix = i == selected and '> ' or '  '
+            if self.tab == 1 then
+                local have = e.stock[r.id] or 0
+                local reserve = e.reserved[r.id] or 0
+                local status = have < reserve and '库存不足'
+                    or r.band and precaching[r.band.material] and '正在预缓存'
+                    or r.band and (have - reserve <= r.band.low or refill.s.active[r.band.material]) and '等待预缓存'
+                    or '充足'
+                self:put(2, y, prefix .. e.M.name(r.id, true), left - 42, ink.text, bg)
+                self:put(left - 38, y, amount(have), 12, ink.cyan, bg)
+                self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
+                self:put(
+                    left - 12,
+                    y,
+                    status,
+                    12,
+                    status == '充足' and ink.green or ink.amber,
+                    bg
+                )
+            elseif self.tab == 2 then
+                local s = e.s.arrays[r.address]
+                local b = s.batch
+                local label = e.errors[r.address] and '已暂停'
+                    or b and phase(e, b, s)
+                    or e.status[r.address]
+                    or '空闲'
+                self:put(2, y, prefix .. self:recordName(e.cfg, 'arrays', r), 19, ink.cyan, bg)
+                self:put(
+                    22,
+                    y,
+                    label
+                        .. (
+                            b
+                                and ' ×' .. b.count .. ' ' .. (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
+                            or ''
+                        ),
+                    left - 20,
+                    e.errors[r.address] and ink.red
+                        or b and b.intakeCheck and b.intakeCheck.first and ink.amber
+                        or ink.text,
+                    bg
+                )
+            else
+                self:put(
+                    2,
+                    y,
+                    prefix .. r.label .. '  ' .. (r.error and '已暂停' or r.status),
+                    left,
+                    r.error and ink.red or ink.text,
+                    bg
+                )
+            end
+        end
+        self:put(
+            2,
+            h - 8,
+            string.format(
+                '%d / %d  第 %d/%d 页',
+                #list > 0 and selected or 0,
+                #list,
+                page + 1,
+                math.max(1, math.ceil(#list / self.perPage))
+            ),
+            left,
+            ink.dim
+        )
     end
-    self:put(
-        2,
-        h - 8,
-        string.format(
-            '%d / %d  第 %d/%d 页',
-            #list > 0 and selected or 0,
-            #list,
-            page + 1,
-            math.max(1, math.ceil(#list / self.perPage))
-        ),
-        left,
-        ink.dim
-    )
     local row = list[selected]
     if row then
         if self.tab == 1 then
@@ -4752,9 +4481,9 @@ function G:runtime(e, refill)
                 2,
                 h - 4,
                 '现存 '
-                    .. exact(e.stock and (e.stock[row.id] or 0))
+                    .. exact(e.stock[row.id] or 0)
                     .. ' L  已预留 '
-                    .. exact((e.reserved or {})[row.id] or 0)
+                    .. exact(e.reserved[row.id] or 0)
                     .. ' L',
                 w - 3
             )
@@ -4769,7 +4498,7 @@ function G:runtime(e, refill)
             )
         elseif self.tab == 2 then
             local s = e.s.arrays[row.address]
-            local b = s and s.batch
+            local b = s.batch
             local label, explanation
             if b then
                 label, explanation = phase(e, b, s)
@@ -4803,12 +4532,12 @@ function G:runtime(e, refill)
             elseif not e.errors[row.address] and lines == 1 then
                 local leases = {}
                 for tier = 1, 10 do
-                    local c = s and s.lease and s.lease[tier]
+                    local c = s.lease and s.lease[tier]
                     if c then
                         leases[#leases + 1] = 'T' .. tier
                     end
                 end
-                local tier = (e.provided or {})[row.address]
+                local tier = e.provided[row.address]
                 self:put(
                     2,
                     h - 3,
@@ -4817,8 +4546,7 @@ function G:runtime(e, refill)
                             .. ' / '
                             .. (tier and '已装载 T' .. tier or '未装载蜂群')
                             .. ' / '
-                            .. (#leases > 0 and table.concat(leases, '，') or '未借用')
-                            .. (s and s.request and ' / 等待 T' .. s.request.tier or ''),
+                            .. (#leases > 0 and table.concat(leases, '，') or '未借用'),
                     w - 3,
                     ink.dim
                 )
@@ -4845,18 +4573,7 @@ function G:runtime(e, refill)
             self.nodeOnly and '返回阵列' or '查看节点',
             self.nodeOnly
         )
-        if self.nodeOnly then
-            for y = 8, h - 6 do
-                self.rows[y] = {}
-            end
-            -- Remove covered row hitboxes before drawing the node panel.
-            local hits = {}
-            for _, hit in ipairs(self.hits) do
-                if hit.y < 8 or hit.y > h - 6 then
-                    hits[#hits + 1] = hit
-                end
-            end
-            self.hits = hits
+        if onlyNodes then
             self:arrayPanel(e, 2, 8, w - 3, h - 8)
         end
     end
@@ -4873,16 +4590,13 @@ end
 
 function G:arrayPanel(e, x, top, width, bottom)
     local a = e.arrays[self.arrayIndex]
-    if not a then
-        return
-    end
     local s = e.s.arrays[a.address]
-    local b = s and s.batch
+    local b = s.batch
     self:put(x, top, self:recordName(e.cfg, 'arrays', a), width - 20, ink.cyan)
     self:button('array-', x + width - 18, top, '上一台')
     self:button('array+', x + width - 8, top, '下一台')
     local external = e.cfg.externalBees
-    local tier = not external and (e.provided or {})[a.address]
+    local tier = not external and e.provided[a.address]
     local product = b
         and (b.collection and '算力奇点合并加工' or e.s.patterns[b.key].pattern.label)
     self:put(
@@ -4907,7 +4621,7 @@ function G:arrayPanel(e, x, top, width, bottom)
             or b and b.intakeCheck and b.intakeCheck.first and ink.amber
             or ink.green
     )
-    local observed = (e.observations or {})[a.address]
+    local observed = e.observations[a.address]
     local views, workers = {}, {}
     for _, n in pairs(observed or {}) do
         views[n.address] = n
@@ -4956,7 +4670,7 @@ function G:arrayPanel(e, x, top, width, bottom)
                 elseif b.phase == 'run' then
                     status = observed and '本批完成' or '待读取'
                 else
-                    local cached = (e.nodeCache or {})[address]
+                    local cached = e.nodeCache[address]
                     local accepted = b.phase ~= 'admit' or worker.accepted or b.intakeCheck
                     status = (
                         accepted and '已取料 '
@@ -5059,29 +4773,17 @@ files[#files + 1] = {
 -- No machine may consume from the receiver until its admission gate has closed.
 local I = {}
 function I.key(s)
-    local tag = ''
-    if s.hasTag then
-        assert(
-            s.tag,
-            '无法读取物品 NBT 数据，请启用 OC 的物品 NBT 访问或使用无标签原料'
-        )
-        tag = s.tag
-    end
+    local tag = s.hasTag and assert(s.tag, '无法读取物品 NBT，请启用 OC 的 NBT 访问')
+        or ''
     return 'i:' .. #s.name .. ':' .. s.name .. ':' .. tostring(s.damage or 0) .. ':' .. tag
-end
-
-function I.amount(s, fluid)
-    return fluid and (s.amount or s.size) or s.size
 end
 
 function I.inventory(items)
     local counts = {}
     for _, s in pairs(items) do
-        local n = I.amount(s)
-        if n > 0 then
+        if s.size > 0 then
             local key = I.key(s)
-            counts[key] = (counts[key] or 0) + n
-            assert(counts[key] <= 9007199254740991, '库存数量过大，OC 无法准确计数')
+            counts[key] = (counts[key] or 0) + s.size
         end
     end
     return counts
@@ -5122,44 +4824,38 @@ function I.singularity(outputs)
     end
 end
 
+local function patternItems(stacks, message)
+    local counts, label = {}
+    for _, s in pairs(stacks) do
+        if s.name and (s.amount or s.size) > 0 then
+            assert(s.damage ~= nil and not s.fluidPacket, message)
+            local key = I.key(s)
+            counts[key] = (counts[key] or 0) + s.size
+            label = label or s.label or s.name
+        end
+    end
+    return counts, label
+end
+
 function I.catalog(patterns)
     local result = { patterns = {} }
     for slot, p in pairs(patterns) do
         assert(p.isCraftable == false, '请将槽位 ' .. slot .. ' 中的样板设为处理样板')
-        local entry = { slot = slot, inputs = {}, outputs = {} }
-        for _, s in pairs(p.inputs) do
-            if s.name then
-                assert(
-                    not s.name:lower():find('pattern', 1, true)
-                        and not s.name:lower():find('packet', 1, true),
-                    '处理样板的输入只能包含固体原料，不能包含样板或流体'
-                )
-                local fluid = s.amount ~= nil and s.damage == nil
-                local n = I.amount(s, fluid)
-                if n > 0 then
-                    assert(
-                        not fluid,
-                        '处理样板的输入只能包含固体原料，请删除流体输入'
-                    )
-                    local key = I.key(s)
-                    entry.inputs[key] = (entry.inputs[key] or 0) + n
-                end
-            end
-        end
-        assert(next(entry.inputs), '槽位 ' .. slot .. ' 中的样板未填写固体原料')
-
-        for _, s in pairs(p.outputs) do
-            if s.name and I.amount(s, s.amount ~= nil and s.damage == nil) > 0 then
-                assert(s.damage ~= nil, '处理样板的输出必须是物品')
-                local key = I.key(s)
-                entry.outputs[key] = (entry.outputs[key] or 0) + I.amount(s, false)
-                entry.label = entry.label or s.label or s.name
-            end
-        end
-        assert(next(entry.outputs), '处理样板未填写物品输出')
-        entry.singularity = I.singularity(entry.outputs)
-        local inputs = identity(entry.inputs)
-        entry.key = #inputs .. ':' .. inputs .. identity(entry.outputs)
+        local inputs = patternItems(
+            p.inputs,
+            '处理样板的输入只能包含固体原料，请删除流体输入'
+        )
+        local outputs, label = patternItems(p.outputs, '处理样板的输出必须是物品')
+        assert(next(inputs), '槽位 ' .. slot .. ' 中的样板未填写固体原料')
+        assert(next(outputs), '处理样板未填写物品输出')
+        local signature = identity(inputs)
+        local entry = {
+            slot = slot,
+            inputs = inputs,
+            label = label,
+            singularity = I.singularity(outputs),
+            key = #signature .. ':' .. signature .. identity(outputs),
+        }
         for _, other in ipairs(result.patterns) do
             assert(
                 not subset(entry.inputs, other.inputs) and not subset(other.inputs, entry.inputs),
@@ -5177,28 +4873,11 @@ function I.catalog(patterns)
 end
 
 function I.identify(catalog, counts)
-    if not next(counts) then
-        return nil
-    end
     local partial
     for _, p in ipairs(catalog.patterns) do
-        local compatible = true
-        for key, n in pairs(counts) do
-            if n > 0 and not p.inputs[key] then
-                compatible = false
-                break
-            end
-        end
-        if compatible then
+        if subset(counts, p.inputs) then
             partial = true
-            local ready = true
-            for key in pairs(p.inputs) do
-                if (counts[key] or 0) == 0 then
-                    ready = false
-                    break
-                end
-            end
-            if ready then
+            if subset(p.inputs, counts) then
                 return p
             end
         end
@@ -5212,18 +4891,11 @@ end
 -- The largest ceil(r_i/v_i) includes that accepted partial delivery; floor-min is ready now.
 function I.receipts(pattern, counts)
     local admitted, complete = 0, math.huge
-    for key, n in pairs(counts) do
-        assert(n == 0 or pattern.inputs[key], '已接订单中出现无法识别的原料')
-    end
     for key, need in pairs(pattern.inputs) do
         local n = counts[key] or 0
         admitted = math.max(admitted, math.ceil(n / need))
         complete = math.min(complete, math.floor(n / need))
     end
-    assert(
-        admitted >= 1 and admitted <= 2147483647,
-        '一单最多支持 2147483647 份配方，请分单下单'
-    )
     assert(
         complete >= admitted - 1,
         '多份配方原料未到齐，接收库存可能被提前抽取或发生混料'
@@ -5243,24 +4915,14 @@ function L.new(cfg, proxy, U)
     return setmetatable({ proxy = proxy, inventories = U.index(cfg.inventories) }, L)
 end
 function L:stack(id, slot)
-    local e = assert(self.inventories[id], '未配置元件容器连接：' .. tostring(id))
+    local e = self.inventories[id]
     return self.proxy(e.transposer).getStackInSlot(e.side, slot)
-end
-
-function L:size(id)
-    local e = assert(self.inventories[id])
-    return assert(
-        self.proxy(e.transposer).getInventorySize(e.side),
-        '无法读取元件容器，请检查转运器方向和连接：' .. id
-    )
 end
 
 function L:transfer(source, target, sourceSlot, targetSlot)
     local from, to = self.inventories[source], self.inventories[target]
-    local n, err = self.proxy(from.transposer)
-        .transferItem(from.side, to.side, 1, sourceSlot, targetSlot)
-    assert(n ~= nil, err or '元件搬运失败')
-    return n > 0
+    local mover = self.proxy(from.transposer)
+    return assert(mover.transferItem(from.side, to.side, 1, sourceSlot, targetSlot)) > 0
 end
 return L
 ]=],
@@ -5270,6 +4932,7 @@ files[#files + 1] = {
     code = [=[
 -- IDs: GT 5.09.54.133. Chinese names: GTNH-Translations 816761d, fluid.entangled_*.
 local r, byName = {}, {}
+r.byName = byName
 local function add(source, id, unit, label, short)
     local m = {
         source = source,
@@ -5277,6 +4940,8 @@ local function add(source, id, unit, label, short)
         unit = unit,
         label = label,
         short = short,
+        drive = math.floor(#r / 10) + 1,
+        slot = #r % 10 + 1,
     }
     m.condensateLabel = '纠缠玻色-爱因斯坦凝聚态' .. short
     r[#r + 1] = m
@@ -5352,7 +5017,7 @@ files[#files + 1] = {
 local L = {}
 function L.steps(raw)
     local result = {}
-    for _, s in pairs(raw or {}) do
+    for _, s in pairs(raw) do
         result[#result + 1] = { tier = s.nanite.tier, start = s.start, finish = s['end'] }
     end
     table.sort(result, function(a, b)
@@ -5379,13 +5044,12 @@ function L.choose(workers, previous, length)
 end
 
 function L.tier(required, cells)
-    local selected
-    for tier in pairs(cells) do
-        if tier >= required and (not selected or tier < selected) then
-            selected = tier
+    for tier = required, 10 do
+        if cells[tier] then
+            return tier
         end
     end
-    return assert(selected, '未配置能够满足 T' .. required .. ' 的蜂群')
+    error('未配置能够满足 T' .. required .. ' 的蜂群')
 end
 
 function L.requested(steps, progress)
@@ -5405,38 +5069,28 @@ files[#files + 1] = {
 -- Configuration edits consult the machines that still have work.
 local R = {}
 function R.idle(cfg, proxy)
-    local ch = cfg.channels and cfg.channels[1]
-    if ch and ch.buffer and ch.buffer ~= '' then
+    local ch = cfg.channels[1]
+    if ch and ch.buffer ~= '' then
         assert(
             not next(proxy(ch.buffer).getItemsInNetwork()),
             '仍有待领取的原料，请先按 Q 完成已接订单'
         )
     end
-    for _, a in ipairs(cfg.arrays or {}) do
-        if a.enabled then
-            for _, node in ipairs(a.nodes) do
-                assert(
-                    not proxy(node.address).hasWork(),
-                    '仍有节点正在加工，请先按 Q 完成已接订单'
-                )
-            end
+    for _, a in ipairs(cfg.arrays) do
+        for _, node in ipairs(a.nodes) do
+            assert(
+                not proxy(node.address).hasWork(),
+                '仍有节点正在加工，请先按 Q 完成已接订单'
+            )
         end
     end
 end
 function R.check(cfg, old, U, proxy)
-    if not old then
-        return true
-    end
-    local oldChannel = old.channels and old.channels[1]
-    local channel = cfg.channels and cfg.channels[1]
+    local oldChannel, channel = old.channels[1], cfg.channels[1]
     if
-        oldChannel
-        and channel
-        and (
-            oldChannel.buffer ~= channel.buffer
-            or oldChannel.redstone ~= channel.redstone
-            or oldChannel.gateSide ~= channel.gateSide
-        )
+        oldChannel.buffer ~= channel.buffer
+        or oldChannel.redstone ~= channel.redstone
+        or oldChannel.gateSide ~= channel.gateSide
     then
         local reader = proxy(oldChannel.buffer)
         assert(
@@ -5492,9 +5146,10 @@ function R.check(cfg, old, U, proxy)
         end
         return true
     end
-    for _, a in ipairs(old.arrays or {}) do
+    -- The caller has already selected the previously enabled, connected arrays.
+    for _, a in ipairs(old.arrays) do
         local nextArray = arrays[a.address]
-        local routeChanged = checkBees and a.enabled and not keepsBeeRoute(a, nextArray)
+        local routeChanged = checkBees and not keepsBeeRoute(a, nextArray)
         if routeChanged then
             local tip = '请先按 Q 等待蜂群归位，再修改阵列的蜂群连接：'
                 .. a.address
@@ -5515,17 +5170,15 @@ function R.check(cfg, old, U, proxy)
                 )
             end
         end
-        if
-            a.enabled and (routeChanged or not U.equal(a, nextArray) or old.storage ~= cfg.storage)
-        then
-            local bound = nextArray and nextArray.enabled and U.index(nextArray.nodes, 'address')
-                or {}
+        local same = not routeChanged
+            and nextArray
+            and nextArray.enabled
+            and old.storage == cfg.storage
+            and nextArray.diode == a.diode
+        if not same or not U.equal(a.nodes, nextArray.nodes) then
+            local bound = same and U.index(nextArray.nodes, 'address') or {}
             for _, n in ipairs(a.nodes) do
-                local same = bound[n.address]
-                    and old.storage == cfg.storage
-                    and nextArray.diode == a.diode
-                    and not routeChanged
-                if not same then
+                if not bound[n.address] then
                     local node = proxy(n.address)
                     assert(
                         not node or not node.hasWork(),
@@ -5549,11 +5202,9 @@ R.__index = R
 function R.new(engine)
     local self = setmetatable({
         e = engine,
-        materials = {},
-        bands = {},
+        materials = engine.M.byName,
+        bands = engine.U.index(engine.cfg.bands, 'material'),
         detail = {},
-        returns = {},
-        initialized = {},
         retry = {},
     }, R)
     local e = engine
@@ -5561,34 +5212,23 @@ function R.new(engine)
     self.s = { feeds = {}, generators = {}, active = {} }
     e.s.refill = self.s
     self.draining = true
-    for _, m in ipairs(e.M) do
-        self.materials[m.source] = m
-    end
-    for _, b in ipairs(e.cfg.bands) do
-        assert(self.materials[b.material], '未知流体：' .. b.material)
-        self.bands[b.material] = b
-    end
     for _, f in ipairs(e.cfg.feeds) do
-        if progress then
-            progress('检查预缓存设备', '主网流体转运 ME-IO 端口')
-        end
         local state = { pending = {} }
         self.s.feeds[f.id] = state
         self.retry[f.id] = {}
-        assert(e.log:size(f.io) == 12, '主网流体转运 ME-IO 端口应有 12 个槽')
         for i, c in ipairs(f.cells) do
             if progress then
                 progress('盘点预缓存元件', e.M.name(c.material), i - 1, #f.cells)
             end
             local stack = e.log:stack(c.inventory, c.slot)
-            if stack then
-                self:cell(c, stack)
-            else
+            if not stack then
                 assert(
                     not state.loading and (e.log:stack(f.io, 1) or e.log:stack(f.io, 7)),
                     '请将预缓存流体元件放回登记的驱动器槽位'
                 )
                 state.loading = { index = i, phase = 'io' }
+            elseif stack.storedFluidCount >= self.materials[c.material].unit then
+                state.pending[i] = { amount = stack.storedFluidCount }
             end
         end
         if progress then
@@ -5596,27 +5236,6 @@ function R.new(engine)
         end
     end
     return self
-end
-
-function R:cell(c, stack)
-    local e = self.e
-    local source = c.inventory
-    stack = stack
-        or assert(
-            e.log:stack(source, c.slot),
-            '指定驱动器槽位中没有流体元件：' .. source .. ':' .. c.slot
-        )
-    assert(
-        stack.storedFluidCount and stack.remainingFluidCount,
-        '驱动器槽位须放置已分区的 ME 流体存储元件'
-    )
-    for _, fluid in pairs(stack.availableFluids or {}) do
-        assert(
-            fluid.name == c.material,
-            '流体元件中含有其他流体，预期流体为：' .. c.material
-        )
-    end
-    return stack.storedFluidCount, stack.storedFluidCount + stack.remainingFluidCount
 end
 
 function R:generators(feed)
@@ -5628,21 +5247,20 @@ function R:generators(feed)
         self.generatorAt = e.io.time() + 5
     end
     for _, g in ipairs(e.cfg.generators) do
-        if not feed or g.feed == feed then
+        local s = self.s.generators[g.address]
+        -- Startup and emptying a cell can reveal new work. Between them, follow busy machines only.
+        if g.feed == feed or (not feed and s.busy) then
             local p = e.io.proxy(g.address)
             local busy = p.hasWork()
             local progress = busy and p.getWorkProgress() or 0
-            local s = self.s.generators[g.address] or { epoch = 0 }
-            self.s.generators[g.address] = s
-            if s.busy and (not busy or progress < s.progress) then
+            if not s then
+                s = { epoch = 0 }
+                self.s.generators[g.address] = s
+                p.setWorkAllowed(true)
+            elseif s.busy and (not busy or progress < s.progress) then
                 s.epoch = s.epoch + 1
             end
             s.busy, s.progress = busy, progress
-            self.enabled = self.enabled or {}
-            if not self.enabled[g.address] then
-                p.setWorkAllowed(true)
-                self.enabled[g.address] = true
-            end
         end
     end
 end
@@ -5651,49 +5269,36 @@ function R:observe(f)
     local e = self.e
     local s = self.s.feeds[f.id]
     local released = false
-    for i, c in ipairs(f.cells) do
-        if not s.loading or s.loading.index ~= i then
-            local m = self.materials[c.material]
-            local pending = s.pending[i]
-            local amount
-            if not self.initialized[f.id] or pending and not pending.finish then
-                amount = self:cell(c)
+    for i, pending in pairs(s.pending) do
+        if pending.finish then
+            local done = true
+            for address, epoch in pairs(pending.finish) do
+                local g = self.s.generators[address]
+                if g.busy and g.epoch < epoch then
+                    done = false
+                    break
+                end
             end
-            -- A machine can start between the earlier machine sample and this cell read.
-            if pending and not pending.finish and amount < m.unit then
+            if done then
+                s.pending[i] = nil
+                released = true
+            end
+        else
+            local c = f.cells[i]
+            local amount = e.log:stack(c.inventory, c.slot).storedFluidCount
+            if amount < self.materials[c.material].unit then
+                -- The last input may have started a cycle since the preceding machine read.
                 self:generators(f.id)
-            end
-            if pending then
-                if pending.finish then
-                    local done = true
-                    for address, epoch in pairs(pending.finish) do
-                        local g = self.s.generators[address]
-                        if g.busy and g.epoch < epoch then
-                            done = false
-                        end
-                    end
-                    if done then
-                        s.pending[i] = nil
-                        released = true
-                    end
-                elseif amount < m.unit then
-                    pending.finish = {}
-                    for _, g in ipairs(e.cfg.generators) do
-                        if g.feed == f.id then
-                            local gs = self.s.generators[g.address]
-                            if gs.busy then
-                                pending.finish[g.address] = gs.epoch + 1
-                            end
-                        end
+                pending.finish = {}
+                for _, g in ipairs(e.cfg.generators) do
+                    local gs = self.s.generators[g.address]
+                    if g.feed == f.id and gs.busy then
+                        pending.finish[g.address] = gs.epoch + 1
                     end
                 end
             end
-            if not s.pending[i] and amount and amount >= m.unit then
-                s.pending[i] = { amount = amount }
-            end
         end
     end
-    self.initialized[f.id] = true
     return released
 end
 
@@ -5710,21 +5315,16 @@ function R:receive(f)
             task.phase = 'io'
         end
     elseif task.phase == 'io' then
-        local wait = self.returns[f.id]
-        if not wait or wait.task ~= task then
-            wait = { task = task, since = e.now }
-            self.returns[f.id] = wait
-        end
-        if e.now < (wait.nextAt or -math.huge) then
+        task.since = task.since or e.now
+        if task.nextAt and e.now < task.nextAt then
             return
         end
         local stack = e.log:stack(f.io, 7)
         if stack then
-            self.returns[f.id] = nil
-            task.amount = self:cell(c, stack)
+            task.amount = stack.storedFluidCount
             task.phase = 'back'
-        elseif e.now - wait.since >= 30 then
-            wait.nextAt = e.now + 1
+        elseif e.now - task.since >= 30 then
+            task.nextAt = e.now + 1
         end
     elseif task.phase == 'back' then
         if e.log:transfer(f.io, c.inventory, 7, c.slot) then
@@ -5795,8 +5395,10 @@ function R:scan()
             return
         end
     end
-    -- Clearing a completed production claim must precede the matching stock read.
-    e:stockRead(released)
+    -- Reuse the dispatch snapshot until an in-flight amount leaves the pending total.
+    if released then
+        e.stock = e.storage.getStoredCondensate()
+    end
     local pending = {}
     for _, f in ipairs(e.cfg.feeds) do
         local s = self.s.feeds[f.id]
@@ -5851,7 +5453,8 @@ function R:scan()
                     and not s.pending[i]
                     and e.now >= (self.retry[f.id][i] or 0)
                 then
-                    local _, cap = self:cell(c)
+                    local stack = e.log:stack(c.inventory, c.slot)
+                    local cap = stack.storedFluidCount + stack.remainingFluidCount
                     if capacity + cap <= e.cfg.fieldLimit then
                         s.cursor = i
                         s.loading = { index = i, phase = 'out', capacity = cap }
@@ -5889,7 +5492,7 @@ function S.new(base, fs, serialization, yield)
     function self.write(name, value)
         local path = base .. name
         local f = assert(io.open(path .. '.tmp', 'w'))
-        local buffer, bytes, seen = {}, 0, {}
+        local buffer, bytes = {}, 0
         local function flush()
             if #buffer > 0 then
                 assert(f:write(table.concat(buffer)))
@@ -5908,8 +5511,6 @@ function S.new(base, fs, serialization, yield)
         end
         local function encode(v)
             if type(v) == 'table' then
-                assert(not seen[v], '不能保存包含循环引用的状态')
-                seen[v] = true
                 put('{')
                 local index = 1
                 for k, item in pairs(v) do
@@ -5924,7 +5525,6 @@ function S.new(base, fs, serialization, yield)
                     put(',')
                 end
                 put('}')
-                seen[v] = nil
             elseif type(v) == 'string' then
                 put('"')
                 -- Short chunks avoid OC's expensive long-string pattern implementation.
@@ -5934,10 +5534,10 @@ function S.new(base, fs, serialization, yield)
                     end)))
                 end
                 put('"')
-            elseif type(v) == 'number' and v == v and math.abs(v) < math.huge then
+            elseif type(v) == 'number' then
                 put(string.format('%.17g', v))
             else
-                put(serialization.serialize(v))
+                put(tostring(v))
             end
         end
         local ok, err = pcall(function()
@@ -6005,31 +5605,27 @@ function U.equal(a, b)
 end
 
 function U.integer(n, lo, hi)
-    return type(n) == 'number'
-        and n == math.floor(n)
-        and n >= (lo or 0)
-        and n <= (hi or 9007199254740991)
+    return type(n) == 'number' and n == math.floor(n) and n >= lo and n <= hi
 end
 
 function U.add(a, b, m)
-    for k, v in pairs(b or {}) do
-        a[k] = (a[k] or 0) + v * (m or 1)
-        assert(a[k] <= 9007199254740991, '数量过大，OC 无法准确计数：' .. k)
+    m = m or 1
+    for k, v in pairs(b) do
+        a[k] = (a[k] or 0) + v * m
     end
     return a
 end
 
 function U.total(a)
     local n = 0
-    for _, v in pairs(a or {}) do
+    for _, v in pairs(a) do
         n = n + v
     end
-    assert(n <= 9007199254740991, '总量过大，OC 无法准确计数')
     return n
 end
 
 function U.fits(stock, need)
-    for k, v in pairs(need or {}) do
+    for k, v in pairs(need) do
         if (stock[k] or 0) < v then
             return false
         end
@@ -6052,8 +5648,9 @@ end
 
 function U.index(list, key)
     local r = {}
-    for _, v in ipairs(list or {}) do
-        r[v[key or 'id']] = v
+    key = key or 'id'
+    for _, v in ipairs(list) do
+        r[v[key]] = v
     end
     return r
 end

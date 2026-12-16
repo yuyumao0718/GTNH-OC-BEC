@@ -27,6 +27,8 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     end
     local ex = dofile(ROOT .. 'examples/two-arrays.lua')
     local cfg = ex.cfg
+    -- The fluid drive uses slot 1. Different slots still require separate faces.
+    cfg.beePools[1].cells[1].slot, cfg.beePools[1].cells[2].slot = 2, 3
     local original = U.copy(cfg)
     local drafts = 0
     local editor = F.new(ui, cfg, ex.component, {
@@ -78,12 +80,32 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     for _, row in ipairs(editor:form()) do
         if row.label == '流体转运器' then
             row.set('TA')
+        elseif row.label == '主网流体转运 ME-IO 端口方向' then
+            row.set(5)
         end
     end
     click('save')
     assert(editor.saved, editor.message)
     assert(cfg.feeds[1].cells[1].inventory == 'raw' and editor:inventory('raw').transposer == 'TA')
     assert(U.equal(cfg.beePools, original.beePools) and U.equal(cfg.arrays, original.arrays))
+
+    editor = F.new(ui, cfg, ex.component, editor.save)
+    click('tab:2')
+    click('bees:oc')
+    click('save')
+    assert(not editor.saved and editor.message:find('流体驱动器与蜂群箱', 1, true))
+    assert(cfg.feeds[1].cells[1].inventory == 'raw')
+    click('tab:1')
+    click('select:2')
+    for _, row in ipairs(editor:form()) do
+        if row.label == '流体转运器' then
+            row.set('TF')
+        end
+    end
+    click('save')
+    assert(editor.saved, editor.message)
+    assert(editor:inventory('bees-A').transposer == 'TA')
+    assert(editor:inventory('raw').transposer == 'TF')
 
     local demo = dofile(ROOT .. 'tests/gui_fixture.lua')
     local e = demo.engine

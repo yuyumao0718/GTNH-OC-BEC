@@ -1,5 +1,6 @@
 -- IDs: GT 5.09.54.133. Chinese names: GTNH-Translations 816761d, fluid.entangled_*.
 local r, byName = {}, {}
+r.byName = byName
 local function add(source, id, unit, label, short)
     local m = {
         source = source,
@@ -7,6 +8,8 @@ local function add(source, id, unit, label, short)
         unit = unit,
         label = label,
         short = short,
+        drive = math.floor(#r / 10) + 1,
+        slot = #r % 10 + 1,
     }
     m.condensateLabel = '纠缠玻色-爱因斯坦凝聚态' .. short
     r[#r + 1] = m
