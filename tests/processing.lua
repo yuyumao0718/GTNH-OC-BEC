@@ -9,8 +9,8 @@ local function resources(e)
     end
     error('resource scan did not complete')
 end
-local function running()
-    local w = make(2, 64, { nodes = 16, stageTicks = 400 })
+local function running(arrays, orders)
+    local w = make(arrays or 2, orders or 64, { nodes = 16, stageTicks = 400 })
     for _ = 1, 500 do
         w.tick()
         local ready = true
@@ -102,6 +102,73 @@ do
     assert(progress == 32 and status == 32, 'one progress read and one completion check per worker')
 end
 print('  PASS input service during scans, complete final slice and two reads per active worker')
+
+do
+    local w = running(6, 119)
+    local reads, checks = {}, 0
+    for id, node in pairs(w.nodes) do
+        local p = w.components[id]
+        local progress, has = p.getWorkProgress, p.hasWork
+        p.getWorkProgress = function()
+            reads[node.array] = (reads[node.array] or 0) + 1
+            return progress()
+        end
+        p.hasWork = function()
+            checks = checks + 1
+            return has()
+        end
+    end
+    local function scan()
+        reads, checks = {}, 0
+        for _, a in ipairs(w.e.arrays) do
+            w.state.arrays[a.address].batch.nextScan = nil
+            w.e:array(a)
+        end
+    end
+    scan()
+    scan()
+    assert(checks == 96 and reads.a1 == 16)
+    for i = 2, 6 do
+        assert(reads['a' .. i] == 1)
+    end
+    local b = w.state.arrays.a2.batch
+    local before, due = b.reference, b.nextScan
+    w.e:display('a2')
+    w.e:display('a2')
+    assert(reads.a2 == 17 and checks == 112 and b.reference == before and b.nextScan == due)
+    assert(w.e.observations.a2[1].parallel == 2 and w.e.observations.a2[16].parallel == 1)
+    scan()
+    assert(checks == 96 and reads.a1 == 1 and reads.a2 == 16)
+    w.finish(2000)
+end
+print('  PASS six arrays use 21 progress reads and 96 completion checks, switching panels once')
+
+do
+    local w = running()
+    local a, b = w.e.arrays[2], w.state.arrays.a2.batch
+    w.state.patterns[b.key].steps = {
+        { start = 0, finish = 200, tier = 1 },
+        { start = 200, finish = 400, tier = 1 },
+        { start = 400, finish = 800, tier = 2 },
+    }
+    local function scan(first, rest)
+        for i, n in ipairs(a.nodes) do
+            w.nodes[n.address].progress = i == 1 and first or rest
+        end
+        b.nextScan = nil
+        w.e:array(a)
+    end
+    scan(198, 198)
+    scan(201, 199)
+    assert(not b.probe and b.reference == 199, 'equal tiers must not hide a step boundary')
+    scan(202, 201)
+    assert(b.probe.address == 'a2:n2' and b.targetTier == 1)
+    scan(399, 401)
+    assert(not b.probe and b.targetTier == 1, 'wait for the trailing node')
+    scan(402, 403)
+    assert(b.probe.address == 'a2:n1' and b.targetTier == 2)
+end
+print('  PASS reselect at each step, including repeated tiers, and follow the slower worker')
 
 do
     local w = running()

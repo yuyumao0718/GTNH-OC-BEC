@@ -421,6 +421,13 @@ function G:beeWait(e, a)
         )
 end
 
+function G:panelAddress(arrays)
+    if self.w >= 120 or self.tab == 2 and self.nodeOnly then
+        local index = self.tab == 2 and self.selected[2] or self.arrayIndex
+        return arrays[math.min(index, #arrays)].address
+    end
+end
+
 function G:runtime(e, refill)
     if e.loading then
         self:startup(e.loading)

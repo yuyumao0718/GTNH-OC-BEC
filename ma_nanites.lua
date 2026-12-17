@@ -40,7 +40,7 @@ end
 function L.requested(steps, progress)
     for _, s in ipairs(steps) do
         if progress >= s.start and progress < s.finish then
-            return s.tier
+            return s.tier, s
         end
     end
 end

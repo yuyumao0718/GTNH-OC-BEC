@@ -311,6 +311,21 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
         compareFull()
         assert(text():find('已装载 T' .. tier, 1, true))
         assert(not text():find('装载 T' .. tier .. ' 蜂群', 1, true))
+        if tier == 1 and size[1] == 160 then
+            for _ = 1, 20 do
+                switching.tick()
+            end
+            assert(not e.observations.a2)
+            switching.nodes['a2:n16'].progress = 15
+            ui:runtimeEvent('key_down', nil, 0, 208)
+            e:display(ui:panelAddress(e.arrays))
+            ui:runtime(e, r)
+            assert(ui.arrayIndex == 2 and ui.nodePages == 1)
+            assert(text():find('#16  2 并行 T1', 1, true) and text():find('5.0%', 1, true))
+            assert(not text():find('本批完成', 1, true))
+            ui:runtimeEvent('key_down', nil, 0, 200)
+            e:display(ui:panelAddress(e.arrays))
+        end
     end
     -- Overlapping backgrounds, a wide character crossing the dirty edge, removed text and color changes.
     local function sample(short)

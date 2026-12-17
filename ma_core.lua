@@ -23,6 +23,7 @@ function E.new(cfg, state, io, modules)
         M = modules.M,
         status = {},
         arrays = cfg.arrays,
+        displayed = cfg.arrays[1].address,
         errors = {},
         observations = {},
         provided = {},
@@ -1170,6 +1171,95 @@ function E:parallel(w)
     return minimum ~= 1 or maximum ~= w.count
 end
 
+-- Read progress before hasWork: a node can finish while its progress is being read.
+function E:sample(w, details, displayOnly)
+    local cached = self:worker(w)
+    if cached.done then
+        return false
+    end
+    local node = self.io.proxy(w.address)
+    local progress = details and node.getWorkProgress()
+    if node.hasWork() then
+        return true, progress
+    end
+    if not displayOnly then
+        cached.done = true
+    end
+    return false
+end
+
+function E:scanNodes(a, b, steps, displayOnly)
+    local elect = not displayOnly and not self.cfg.externalBees
+    local probe = elect and b.probe
+    local working, progress
+    if probe then
+        working, progress = self:sample(b.workers[probe.index], true)
+        -- Adjacent steps can request the same tier. Always recheck at a step boundary.
+        if working and progress >= probe.step.start and progress < probe.step.finish then
+            b.reference = progress
+            elect = false
+        end
+    end
+
+    local views = (elect or self.displayed == a.address) and {} or nil
+    local workers = elect and {}
+    local length = steps[#steps].finish
+    local complete = true
+    for index, w in ipairs(b.workers) do
+        local active, p = working, progress
+        if not probe or index ~= probe.index then
+            active, p = self:sample(w, views, displayOnly)
+        end
+        if active then
+            complete = false
+            if views then
+                local tier, step = self.N.requested(steps, p)
+                local view = {
+                    address = w.address,
+                    index = index,
+                    progress = p,
+                    tier = tier,
+                    step = step,
+                    parallel = w.count,
+                    length = length,
+                }
+                views[index] = view
+                if workers then
+                    workers[#workers + 1] = view
+                end
+            end
+        end
+    end
+    self.observations[a.address] = views
+    if workers then
+        local ref = self.N.choose(workers, b.reference, length)
+        b.probe = ref
+        if ref then
+            b.reference = ref.progress
+            b.targetTier = self.N.tier(ref.tier, self:beeCells(a))
+            for _, v in ipairs(workers) do
+                if v.step ~= ref.step then
+                    b.probe = nil
+                    break
+                end
+            end
+        end
+    end
+    return complete
+end
+
+-- A panel change needs a complete snapshot without advancing the control loop.
+function E:display(address)
+    if self.displayed == address then
+        return
+    end
+    self.displayed = address
+    local b = address and self.s.arrays[address].batch
+    if b and b.phase == 'run' and not self.observations[address] and not self.errors[address] then
+        self:scanNodes(self.byAddress[address], b, self.s.patterns[b.key].steps, true)
+    end
+end
+
 function E:array(a)
     local s = self.s.arrays[a.address]
     local b = s.batch
@@ -1294,39 +1384,7 @@ function E:array(a)
         if now and (not b.nextScan or now >= b.nextScan) then
             b.scanTier = self.provided[a.address]
             b.nextScan = now + 0.25
-            local workers = not external and {}
-            local views = {}
-            for index, w in ipairs(b.workers) do
-                local cached = self:worker(w)
-                if not cached.done then
-                    local n = self.io.proxy(w.address)
-                    -- Progress is also readable on idle nodes. Check for completion after reading it.
-                    local progress = n.getWorkProgress()
-                    if progress and n.hasWork() then
-                        local tier = self.N.requested(meta.steps, progress)
-                        views[index] = {
-                            address = w.address,
-                            progress = progress,
-                            tier = tier,
-                            parallel = w.count,
-                            length = meta.steps[#meta.steps].finish,
-                        }
-                        if workers then
-                            workers[#workers + 1] = views[index]
-                        end
-                    else
-                        cached.done = true
-                    end
-                end
-            end
-            self.observations[a.address] = views
-            complete = not next(views)
-            local ref = workers
-                and self.N.choose(workers, b.reference, meta.steps[#meta.steps].finish)
-            if ref then
-                b.reference = ref.progress
-                b.targetTier = self.N.tier(ref.tier, self:beeCells(a))
-            end
+            complete = self:scanNodes(a, b, meta.steps)
         end
         if complete then
             s.request, b.targetTier = nil, nil

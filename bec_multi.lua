@@ -199,7 +199,11 @@ local ok, err = xpcall(function()
                 end
             end
             if now - lastDraw >= 1 then
-                screen():runtime(engine, refill)
+                local ui = screen()
+                if not engine.loading then
+                    engine:display(ui:panelAddress(engine.arrays))
+                end
+                ui:runtime(engine, refill)
                 lastDraw = now
             end
         end

@@ -783,6 +783,9 @@ test('real entry preserves Q drain, Ctrl+C pause and pending refill claims', fun
                 return {
                     new = function()
                         return {
+                            panelAddress = function(_, arrays)
+                                return arrays[1].address
+                            end,
                             startup = function(_, status)
                                 if status.stage == '读取配置' then
                                     starts = starts + 1

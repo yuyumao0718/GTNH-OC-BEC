@@ -78,6 +78,7 @@ for _, pause in ipairs({ true, false }) do
     assert(not next(w.e.errors) and w.admitted == 192 and w.produced == 0)
     for id, a in pairs(w.arrays) do
         assert(a.enabled and w.components[id .. ':diode'].getCondensateFilterAt(1) == fluid)
+        w.e:display(id)
         local view = w.e.observations[id][16]
         assert(view.tier == 10 and view.progress == 4 and view.parallel == 2)
     end
