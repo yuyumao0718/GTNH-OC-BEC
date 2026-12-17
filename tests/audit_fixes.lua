@@ -80,6 +80,78 @@ end
 print('  PASS timeout defaults to ten seconds and is shared by all array settings')
 
 do
+    local ex = dofile(ROOT .. 'examples/shared-bees.lua')
+    local size = { 160, 50 }
+    local ui = newUI(size)
+    local editor = F.new(ui, ex.cfg, ex.component, {
+        U = U,
+        draft = function()
+            error('paging must not change the configuration')
+        end,
+    })
+    local function scroll(x, direction)
+        editor:event('scroll', 'screen', x, 8, direction)
+        editor:draw()
+    end
+    for tab = 1, 4 do
+        editor:act('tab:' .. tab)
+        for i in ipairs(editor:objects()) do
+            editor:act('select:' .. i)
+            editor:draw()
+            local before = text(ui)
+            assert(not before:find('下一页') and not before:find('翻页'))
+            assert((before:find('下一个') ~= nil) == (#editor:objects() > 1))
+            scroll(60, -1)
+            assert(text(ui) == before)
+            editor:event('key_down', 'keyboard', 93, 27)
+            editor:draw()
+            assert(text(ui) == before)
+        end
+    end
+    editor:act('tab:3')
+    editor:draw()
+    scroll(3, -1)
+    assert(editor.pos == 2 and editor.offset == 1)
+    size[1], size[2] = 80, 25
+    editor:event('screen_resized')
+    editor:draw()
+    scroll(60, -1)
+    assert(editor.offset == 7)
+    click(editor, 'next')
+    editor:draw()
+    local last = text(ui)
+    assert(editor.offset == 13 and last:find('箱子 2 的方向'))
+    scroll(60, -1)
+    scroll(3, -1)
+    assert(text(ui) == last)
+    editor:event('key_down', 'keyboard', 0, 201)
+    assert(editor.offset == 7)
+    click(editor, 'prev')
+    assert(editor.offset == 1)
+    editor:nodePicker(ex.cfg.arrays[2])
+    editor:draw()
+    assert(text(ui):find('下一页') and not text(ui):find('下一个'))
+    scroll(60, -1)
+    assert(editor.popup.page == 2 and editor.pos == 2)
+    editor:act('back')
+    editor:draw()
+    scroll(60, -1)
+    size[1], size[2] = 160, 50
+    editor:event('screen_resized')
+    editor:draw()
+    assert(editor.offset == 1 and not text(ui):find('下一页'))
+    editor:nodePicker(ex.cfg.arrays[2])
+    editor:draw()
+    local picker = text(ui)
+    assert(not picker:find('下一页') and not picker:find('下一个'))
+    scroll(3, -1)
+    assert(text(ui) == picker)
+end
+print(
+    '  PASS single-page settings stay put and long forms, pickers and object lists page independently'
+)
+
+do
     local w = make(2, 64, { nodes = 16 })
     w.cfg.intakeTimeout = 1
     w.components['a2:n2'].setMaxParallel = function()

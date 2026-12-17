@@ -217,7 +217,7 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
         'external-bees': "editor:act('tab:2'); editor:act('bees:external')",
         'external-arrays': "editor:act('tab:2'); editor:act('bees:external'); editor:act('tab:3')",
         'arrays': "editor:act('tab:3')",
-        'arrays-edit': "editor:act('tab:3'); local found=false; for i,f in ipairs(editor:form()) do if f.label=='算力奇点等待阈值（秒）' then editor.offset=i; editor:activate(f); found=true; break end end; assert(found)",
+        'arrays-edit': "editor:act('tab:3'); local found=false; for _,f in ipairs(editor:form()) do if f.label=='算力奇点等待阈值（秒）' then editor:activate(f); found=true; break end end; assert(found)",
         'channel': "editor:act('tab:4')",
         'recipe-clear': "editor:act('tab:4'); editor:act('clear-recipes')",
         'patterns': "editor:act('tab:4'); editor:patternPicker(example.cfg.channels[1])",
@@ -226,7 +226,7 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
         'shared-pool': "editor:act('tab:2'); pick('box',1)",
         'shared-cell': "editor:act('tab:2'); pick('box',2)",
         'shared-array': "editor:act('tab:3')",
-        'shared-boxes': "editor:act('tab:3'); for i,f in ipairs(editor:form()) do if f.label=='蜂群装载配置' then editor.offset=i; break end end",
+        'shared-boxes': "editor:act('tab:3'); editor:act('select:2'); editor:draw(); editor.offset=editor.lastOffset",
         'nodes': "editor:act('tab:3'); editor:act('select:2'); example.cfg.arrays[2].nodes={}; editor:nodePicker(example.cfg.arrays[2])",
         'nodes-bound': "editor:act('all'); editor:act('apply')",
     }
@@ -238,17 +238,25 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
         canvas.save(out / f'{name}-{width}.png')
         if width == 120:
             canvas.save(root / 'wiki' / f'{name}.png')
-    # Traverse all form pages and selectors on each supported resolution.
+    # Use the same wheel events as the running editor, including at the last page.
     lua.execute("""
+      local function scroll()
+        editor:event('scroll','screen',screen_w-2,8,-1)
+        editor:draw()
+      end
       for tab=1,4 do editor:act('tab:'..tab)
         for i in ipairs(editor:objects()) do editor:act('select:'..i)
           local object=editor:object()
-          if object.kind=='box' then editor:draw()
-          elseif object.kind=='fluids' then
-            editor:draw(); for page=1,editor.fluidPages do editor.fluidPage=page; editor:draw() end
-          else
-            local count=#editor:form()
-            for first=1,math.max(1,count),editor.perPage do editor.offset=first; editor:draw() end
+          editor:draw()
+          if object.kind=='fluids' then
+            for page=1,editor.fluidPages do assert(editor.fluidPage==page); scroll() end
+            assert(editor.fluidPage==editor.fluidPages)
+          elseif object.kind~='box' then
+            local last=1
+            for first=1,math.max(1,#editor:form()),editor.perPage do
+              assert(editor.offset==first); last=first; scroll()
+            end
+            assert(editor.offset==last)
           end
         end
       end

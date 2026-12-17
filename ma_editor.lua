@@ -817,7 +817,7 @@ function F:act(action, button)
     if not self:commit() then
         return
     end
-    local o = self:object()
+    local o, list = self:object()
     if action == 'clear-recipes' then
         self.popup = {
             title = '清除全部配方加工记录？',
@@ -963,29 +963,21 @@ function F:act(action, button)
         if self.popup then
             self:act(action == 'up' and 'prev' or 'next')
         else
-            self.pos = math.max(1, self.pos + (action == 'up' and -1 or 1))
-            self.offset = 1
-            self.selected = {}
+            local pos = self.pos + (action == 'up' and -1 or 1)
+            if list[pos] then
+                self.pos = pos
+                self.offset = 1
+                self.selected = {}
+            end
         end
     elseif action == 'prev' or action == 'next' then
+        local step = action == 'prev' and -1 or 1
         if self.popup then
-            self.popup.page = math.max(
-                1,
-                math.min(self.optionPages or 1, self.popup.page + (action == 'prev' and -1 or 1))
-            )
+            self.popup.page = math.max(1, math.min(self.optionPages, self.popup.page + step))
         elseif o and o.kind == 'fluids' then
-            self.fluidPage = math.max(
-                1,
-                math.min(self.fluidPages or 1, self.fluidPage + (action == 'prev' and -1 or 1))
-            )
-        elseif not o or o.kind ~= 'box' then
-            self.offset = math.max(
-                1,
-                math.min(
-                    math.max(1, #self:form()),
-                    self.offset + (action == 'prev' and -1 or 1) * (self.perPage or 7)
-                )
-            )
+            self.fluidPage = math.max(1, math.min(self.fluidPages, self.fluidPage + step))
+        elseif o and o.kind ~= 'box' then
+            self.offset = math.max(1, math.min(self.lastOffset, self.offset + step * self.perPage))
         end
     elseif action:match('^pick:') and self.popup then
         local p = self.popup
@@ -1330,6 +1322,10 @@ function F:drawFluids(x, width, b)
     )
 end
 
+local function pageStart(row, perPage)
+    return math.floor((row - 1) / perPage) * perPage + 1
+end
+
 function F:draw()
     local ui = self.ui
     local ink = ui.ink
@@ -1399,7 +1395,7 @@ function F:draw()
         end
     end
     local leftPer = self.tab == 3 and math.floor((h - 13) / 2) * 2 or h - 13
-    local first = math.floor((selectedLine - 1) / leftPer) * leftPer + 1
+    local first = pageStart(selectedLine, leftPer)
     for line = first, math.min(#menu, first + leftPer - 1) do
         local i = menu[line]
         if type(i) == 'table' then
@@ -1422,8 +1418,11 @@ function F:draw()
         end
     end
     ui:put(2, h - 6, '对象 ' .. self.pos .. '/' .. #list, left, ink.dim)
-    ui:control('up', 2, h - 5, '上一个')
-    ui:control('down', 12, h - 5, '下一个', false, left - 10)
+    local switchable = not self.popup and #list > 1
+    if switchable then
+        ui:control('up', 2, h - 5, '上一个')
+        ui:control('down', 12, h - 5, '下一个', false, left - 10)
+    end
     if self.tab == 2 and not self.cfg.externalBees then
         ui:control('add', 2, h - 4, '新增蜂群池', false, left)
     elseif self.tab == 4 then
@@ -1432,13 +1431,13 @@ function F:draw()
     if o and (o.kind == 'pool' or o.kind == 'box') then
         ui:control('delete', 2, h - 3, o.kind == 'box' and '删除箱子' or '删除蜂群池')
     end
-    local stride = w >= 120 and 1 or 2
-    self.perPage = math.max(1, math.floor((h - 13) / stride))
+    local paged = false
     if self.popup then
         local p = self.popup
         local step = p.options[1] and p.options[1].detail and 2 or 1
         local per = math.floor((h - 15) / step)
         self.optionPages = math.max(1, math.ceil(#p.options / per))
+        paged = self.optionPages > 1
         p.page = math.min(p.page, self.optionPages)
         ui:put(x, 6, p.title, width, ink.green)
         local start = (p.page - 1) * per + 1
@@ -1471,9 +1470,15 @@ function F:draw()
         self:drawBox(o, x, width)
     elseif o and o.kind == 'fluids' then
         self:drawFluids(x, width, b)
+        paged = self.fluidPages > 1
     else
+        local stride = w >= 120 and 1 or 2
+        self.perPage = math.max(1, math.floor((h - 13) / stride))
         local rows = self:form()
-        self.offset = math.max(1, math.min(self.offset, math.max(1, #rows)))
+        self.lastOffset = pageStart(math.max(1, #rows), self.perPage)
+        local row = self.edit and self.edit.field.index or self.offset
+        self.offset = math.min(pageStart(row, self.perPage), self.lastOffset)
+        paged = self.lastOffset > 1
         local hasSide = false
         for i = self.offset, math.min(#rows, self.offset + self.perPage - 1) do
             local f = rows[i]
@@ -1530,16 +1535,19 @@ function F:draw()
             )
         end
     end
-    local paged = self.popup or not o or o.kind ~= 'box'
     if paged then
         ui:control('prev', x, b.nav, '上一页')
         ui:control('next', x + 12, b.nav, '下一页')
     end
-    ui:control('refresh', x + 24, b.nav, 'F 刷新')
+    ui:control('refresh', paged and x + 24 or x, b.nav, 'F 刷新')
     ui:wrap(2, h - 2, self.message, w - 3, 2, ink.amber)
     ui:control('save', 2, h, 'S 保存并返回')
     ui:control('quit', 22, h, 'Q 返回 / 保留暂存配置')
-    ui:put(47, h, paged and '↑↓对象 []翻页' or '↑↓对象', w - 48, ink.dim)
+    if switchable then
+        ui:put(47, h, paged and '↑↓对象 []翻页' or '↑↓对象', w - 48, ink.dim)
+    elseif paged then
+        ui:put(47, h, self.popup and '↑↓ 或 [] 翻页' or '[]翻页', w - 48, ink.dim)
+    end
     ui:paint()
 end
 
