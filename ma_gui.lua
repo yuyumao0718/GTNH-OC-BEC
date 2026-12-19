@@ -459,15 +459,20 @@ function G:runtime(e, refill)
         end
     end
     local warning = self:intakeWarning(e)
+    local shortage
+    if e.missing and self.tab ~= 3 then
+        shortage = '等待原料到齐 · 缺少 ' .. #e.missing .. ' 种原料，按 3 查看明细'
+    end
     self:put(
         2,
         2,
         warning
+            or shortage
             or e.stopping and e.cfg.externalBees and '正在完成已接订单，可按 Ctrl+C 立即暂停'
             or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
             or '',
         w - 3,
-        warning and ink.amber or ink.green
+        (warning or shortage) and ink.amber or ink.green
     )
     self:put(
         2,
@@ -537,6 +542,13 @@ function G:runtime(e, refill)
                 error = e.errors[c.id],
             },
         }
+        for _, item in ipairs(e.missing or {}) do
+            list[#list + 1] = {
+                label = '  缺少 ' .. exact(item.count) .. ' 个',
+                status = item.label,
+                color = ink.amber,
+            }
+        end
         for _, f in ipairs(e.cfg.feeds) do
             list[#list + 1] = {
                 label = '预缓存纠缠流体：' .. self:recordName(e.cfg, 'feeds', f),
@@ -626,7 +638,7 @@ function G:runtime(e, refill)
                     y,
                     prefix .. r.label .. '  ' .. (r.error and '已暂停' or r.status),
                     left,
-                    r.error and ink.red or ink.text,
+                    r.error and ink.red or r.color or ink.text,
                     bg
                 )
             end
@@ -774,7 +786,9 @@ function G:arrayPanel(e, x, top, width, bottom)
     self:put(
         x,
         top + 1,
-        product and product .. ' ×' .. exact(b.count) or '等待 AE 下单',
+        product and product .. ' ×' .. exact(b.count)
+            or e.missing and '等待原料到齐'
+            or '等待 AE 下单',
         width
     )
     self:put(

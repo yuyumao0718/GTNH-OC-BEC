@@ -54,66 +54,51 @@ local function watch(p, names)
 end
 
 do
-    local w = make(1, 0)
-    local e, c = w.e, w.cfg.channels[1]
-    local calls = watch(w.components.receiver, { 'getItemsInNetwork', 'setItemEventSubscription' })
-    e.now = 0
-    e:channel()
-    assert(calls.getItemsInNetwork == 1 and w.subscribed)
-    e:event('network_item_changed', 'another-network')
-    e.now = 1
-    e:channel()
-    assert(calls.getItemsInNetwork == 1)
-    for _ = 1, 100 do
-        e:event('network_item_changed', c.buffer)
+    local w = make(6, 0, { nodes = 16 })
+    local calls = watch(w.components.receiver, { 'getItemsInNetwork' })
+    w.pattern.inputs[1].size = 2
+    w.boot()
+    local cell = w.inventories.receiver.slots[1]
+    local function poll(now, reads)
+        w.e.now = now
+        w.e:channel()
+        assert(calls.getItemsInNetwork == reads, 'unexpected intake scan at ' .. now)
     end
-    assert(calls.getItemsInNetwork == 1, 'events must not read or schedule recursively')
-    e:channel()
-    assert(calls.getItemsInNetwork == 2, 'coalesce a burst into one snapshot')
-    w.inventories.receiver.slots[1].contents = 2
-    e.now = 10.99
-    e:channel()
-    assert(calls.getItemsInNetwork == 2)
-    e.now = 11
-    e:channel()
-    assert(calls.getItemsInNetwork == 3 and w.closed and #w.state.queue == 0)
-    e.now = 11.24
-    e:channel()
-    assert(calls.getItemsInNetwork == 3)
-    e.now = 11.25
-    e:channel()
-    assert(calls.getItemsInNetwork == 4 and w.state.queue[1].count == 2)
-    assert(not w.subscribed, 'queued orders must stop observing extraction changes')
-    e:event('network_item_changed', c.buffer)
-    e:channel()
-    assert(calls.getItemsInNetwork == 4)
-    w.state.queue = {}
-    e:channel()
-    assert(calls.getItemsInNetwork == 5, 'resubscription must read existing input immediately')
-    e:pause()
-    assert(not w.subscribed)
+    poll(0, 1)
+    assert(not w.closed)
+    cell.contents = 3
+    poll(0.49, 1)
+    poll(0.5, 2)
+    assert(w.closed and #w.state.queue == 0)
+    poll(0.74, 2)
+    poll(0.75, 3)
+    assert(w.closed and #w.state.queue == 0)
+    cell.contents = 4
+    poll(1.24, 3)
+    poll(1.25, 4)
+    assert(w.state.queue[1].count == 2)
+    poll(1.26, 4)
+    w.state.queue, w.state.admission = {}, {}
+    poll(1.27, 4)
+    w.state.admission, cell.contents = nil, 0
+    poll(1.28, 5)
+    assert(not w.closed)
+    w.e:pause()
+    assert(w.closed)
 end
-print(
-    '  PASS AE events coalesce, ignore other networks, settle without another signal and recover missed signals'
-)
+print('  PASS poll at 0.5s, settle at 0.25s and resume immediately without an AE event API')
 
 do
     local w = make(1, 0)
-    local e, c = w.e, w.cfg.channels[1]
-    local reads = 0
-    local original = w.components.receiver.getItemsInNetwork
-    w.components.receiver.getItemsInNetwork = function()
-        reads = reads + 1
-        if reads == 1 then
-            e:event('network_item_changed', c.buffer)
-        end
-        return original()
-    end
-    e:channel()
-    e:channel()
-    assert(reads == 2, 'a signal arriving during a snapshot must survive until the next pass')
+    w.inventories.receiver.slots[1].contents = 2
+    w.boot()
+    w.e:channel()
+    assert(w.closed and #w.state.queue == 0)
+    w.e.now = 0.25
+    w.e:channel()
+    assert(w.state.queue[1].count == 2 and w.closed)
 end
-print('  PASS an AE event during a network read is not lost')
+print('  PASS restart reads existing materials immediately without a network change')
 
 do
     local w = make(1, 32, { nodes = 2 })

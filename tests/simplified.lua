@@ -655,9 +655,6 @@ test('real entry preserves Q drain, Ctrl+C pause and pending refill claims', fun
                     if #queued > 0 then
                         return table.remove(queued, 1)
                     end
-                    if #w.signals > 0 then
-                        return table.unpack(table.remove(w.signals, 1))
-                    end
                     if timeout == 0 then
                         if scale then
                             assert(
@@ -872,7 +869,7 @@ test('real entry preserves Q drain, Ctrl+C pause and pending refill claims', fun
         elseif scale then
             assert(#engine.arrays == scale and not engine.s.arrays['a' .. (scale + 1)])
             assert(#w.cfg.arrays == scale + 1 and w.produced == scale * 16)
-            assert(#errorOutput == 0 and exitWrites == 0 and w.closed and not w.subscribed)
+            assert(#errorOutput == 0 and exitWrites == 0 and w.closed)
             print(
                 string.format(
                     '  PASS %d online arrays: offline array skipped, no duplicate empty polls or node writes on clean Q',

@@ -158,6 +158,14 @@ for width, height in ((120, 38), (80, 25), (160, 50)):
     if width == 160:
         canvas.save(root / 'wiki' / 'ae-intake.png')
     lua.execute('''
+      local w=dofile(ROOT..'tests/waveguide.lua')
+      assert(#w.e.missing==2 and w.closed)
+      ui:runtime(w.e,w.r)
+    ''')
+    canvas.save(out / f'ae-missing-{width}.png')
+    if width == 160:
+        canvas.save(root / 'wiki' / 'ae-missing.png')
+    lua.execute('''
       local make=assert(loadfile(ROOT..'tests/simplified.lua'))('fixture')
       local w=make(6,960,{nodes=16})
       w.stock.entangled_neutronium=1e6

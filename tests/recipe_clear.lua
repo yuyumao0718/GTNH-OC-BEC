@@ -259,8 +259,6 @@ for _, saveConfig in ipairs({ false, true }) do
                         callbacks.save(state)
                     end
                     e.start = function() end
-                    e.subscribe = function() end
-                    e.event = function() end
                     e.requestStop = function() end
                     e.tick = function() end
                     e.drain = function()

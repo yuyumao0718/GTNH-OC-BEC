@@ -29,7 +29,6 @@ local sync = {
     getAllStacks = true,
     transferItem = true,
     getInterfacePattern = true,
-    setItemEventSubscription = true,
 }
 
 function B.world(opt)
@@ -193,10 +192,6 @@ function B.world(opt)
                 end
             end
         end
-        if input.contents ~= w.lastInput and w.subscribed then
-            w.signals[#w.signals + 1] = { 'network_item_changed', 'receiver' }
-        end
-        w.lastInput = input.contents
     end
     function w.elapse(ticks)
         for _ = 1, ticks do

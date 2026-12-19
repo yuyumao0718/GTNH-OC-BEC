@@ -25,7 +25,6 @@ local sync = {
     getInventorySize = true,
     transferItem = true,
     getInterfacePattern = true,
-    setItemEventSubscription = true,
 }
 
 -- Exact integer-tick advance with a constant supplied tier. Jump between stage boundaries.
@@ -164,7 +163,6 @@ function B.run(case, opt)
                     nextDelivery = now + opt.supplyGap
                     firstInput = firstInput or now
                     metrics.jobs[recipe.id].arrival = now
-                    w.signals[#w.signals + 1] = { 'network_item_changed', 'receiver' }
                     break
                 end
             end
@@ -198,7 +196,6 @@ function B.run(case, opt)
                     if n.recipe.singularity then
                         assert(n.count == 1, 'singularity parallel changed')
                     end
-                    w.signals[#w.signals + 1] = { 'network_item_changed', 'receiver' }
                 end
                 local machine = w.arrays[n.array]
                 if n.active and machine.enabled and machine.tier then
@@ -284,10 +281,6 @@ function B.run(case, opt)
     repeat
         loops = loops + 1
         advance(0.05)
-        for _, event in ipairs(w.signals) do
-            w.e:event(table.unpack(event))
-        end
-        w.signals = {}
         w.e:tick()
         assert(not next(w.e.errors), next(w.e.errors) and select(2, next(w.e.errors)))
         for _, a in ipairs(w.cfg.arrays) do

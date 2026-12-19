@@ -178,7 +178,6 @@ local ok, err = xpcall(function()
         local function input(timeout)
             local ev = table.pack(pull(timeout))
             while ev[1] do
-                engine:event(ev[1], ev[2])
                 local action = screen():runtimeEvent(table.unpack(ev, 1, ev.n))
                 if action == 'interrupt' then
                     editing = false
@@ -248,7 +247,6 @@ local ok, err = xpcall(function()
         if interrupted then
             break
         end
-        engine:subscribe(false)
         engine.save()
         engine = nil
         if not editing then
@@ -862,22 +860,6 @@ local function checkWrite(result, reason)
     end
 end
 
-function E:subscribe(enabled)
-    if self.subscribed ~= enabled then
-        checkWrite(self.io.proxy(self.input.buffer).setItemEventSubscription(enabled))
-        self.subscribed = enabled
-        if enabled then
-            self.inputDirty = true
-        end
-    end
-end
-
-function E:event(name, address)
-    if name == 'network_item_changed' and address == self.input.buffer and self.subscribed then
-        self.inputDirty = true
-    end
-end
-
 function E:worker(w)
     local cached = self.nodeCache[w.address]
     if not cached or cached.worker ~= w then
@@ -898,7 +880,7 @@ end
 
 function E:requestStop()
     self.stopping = true
-    self.inputDirty = true
+    self.inputAt = nil
     self:gate(true)
 end
 
@@ -933,7 +915,6 @@ function E:pause(starting)
             failure = label .. '失败：' .. tostring(err)
         end
     end
-    attempt('取消原料子网订阅', self.subscribe, self, false)
     attempt('锁定下单接口', self.gate, self, true)
     for i, a in ipairs(self.arrays) do
         if starting then
@@ -1016,16 +997,14 @@ end
 
 function E:channel()
     if self.s.admission or #self.s.queue > 0 then
-        self:subscribe(false)
         self:gate(true)
         return
     end
-    self:subscribe(true)
-    if not self.inputDirty and self.now < (self.inputAt or 0) then
+    if self.inputAt and self.now < self.inputAt then
         return
     end
-    self.inputDirty = false
-    self.inputAt = self.now + 10
+    self.inputAt = self.now + 0.5
+    self.missing = nil
     local counts = self:items()
     if not next(counts) then
         self.settledAt = nil
@@ -1041,19 +1020,19 @@ function E:channel()
     end
     local p = self.I.identify(self.catalog, counts)
     if not p then
-        self.status[self.input.id] = '等待原料到齐'
+        self.status[self.input.id] = '等待原料到齐，暂时无法区分样板'
         return
     end
     local count, complete = self.I.receipts(p, counts)
     if count ~= complete then
+        self.missing = self.I.shortages(self.catalog, p, counts, count)
         self.status[self.input.id] = '等待原料到齐'
         return
     end
     self.s.patterns[p.key] = self.s.patterns[p.key] or {}
     self.s.patterns[p.key].pattern = p
     self.s.queue[1] = { key = p.key, count = count }
-    self.settledAt = nil
-    self:subscribe(false)
+    self.settledAt, self.inputAt = nil, nil
 end
 
 function E:remaining(s, visit)
@@ -2193,7 +2172,7 @@ function E:drain()
             return false
         end
     end
-    if next(self:items()) then
+    if self.settledAt or next(self:items()) then
         return false
     end
     for _, a in ipairs(self.arrays) do
@@ -4364,15 +4343,20 @@ function G:runtime(e, refill)
         end
     end
     local warning = self:intakeWarning(e)
+    local shortage
+    if e.missing and self.tab ~= 3 then
+        shortage = '等待原料到齐 · 缺少 ' .. #e.missing .. ' 种原料，按 3 查看明细'
+    end
     self:put(
         2,
         2,
         warning
+            or shortage
             or e.stopping and e.cfg.externalBees and '正在完成已接订单，可按 Ctrl+C 立即暂停'
             or e.stopping and '正在完成已接订单并回收蜂群；可按 Ctrl+C 立即暂停'
             or '',
         w - 3,
-        warning and ink.amber or ink.green
+        (warning or shortage) and ink.amber or ink.green
     )
     self:put(
         2,
@@ -4442,6 +4426,13 @@ function G:runtime(e, refill)
                 error = e.errors[c.id],
             },
         }
+        for _, item in ipairs(e.missing or {}) do
+            list[#list + 1] = {
+                label = '  缺少 ' .. exact(item.count) .. ' 个',
+                status = item.label,
+                color = ink.amber,
+            }
+        end
         for _, f in ipairs(e.cfg.feeds) do
             list[#list + 1] = {
                 label = '预缓存纠缠流体：' .. self:recordName(e.cfg, 'feeds', f),
@@ -4531,7 +4522,7 @@ function G:runtime(e, refill)
                     y,
                     prefix .. r.label .. '  ' .. (r.error and '已暂停' or r.status),
                     left,
-                    r.error and ink.red or ink.text,
+                    r.error and ink.red or r.color or ink.text,
                     bg
                 )
             end
@@ -4679,7 +4670,9 @@ function G:arrayPanel(e, x, top, width, bottom)
     self:put(
         x,
         top + 1,
-        product and product .. ' ×' .. exact(b.count) or '等待 AE 下单',
+        product and product .. ' ×' .. exact(b.count)
+            or e.missing and '等待原料到齐'
+            or '等待 AE 下单',
         width
     )
     self:put(
@@ -4901,13 +4894,16 @@ function I.singularity(outputs)
     end
 end
 
-local function patternItems(stacks, message)
+local function patternItems(stacks, message, labels)
     local counts, label = {}
     for _, s in pairs(stacks) do
         if s.name and (s.amount or s.size) > 0 then
             assert(s.damage ~= nil and not s.fluidPacket, message)
             local key = I.key(s)
             counts[key] = (counts[key] or 0) + s.size
+            if labels then
+                labels[key] = s.label or s.name .. ':' .. s.damage
+            end
             label = label or s.label or s.name
         end
     end
@@ -4915,12 +4911,13 @@ local function patternItems(stacks, message)
 end
 
 function I.catalog(patterns)
-    local result = { patterns = {} }
+    local result = { patterns = {}, labels = {} }
     for slot, p in pairs(patterns) do
         assert(p.isCraftable == false, '请将槽位 ' .. slot .. ' 中的样板设为处理样板')
         local inputs = patternItems(
             p.inputs,
-            '处理样板的输入只能包含固体原料，请删除流体输入'
+            '处理样板的输入只能包含固体原料，请删除流体输入',
+            result.labels
         )
         local outputs, label = patternItems(p.outputs, '处理样板的输出必须是物品')
         assert(next(inputs), '槽位 ' .. slot .. ' 中的样板未填写固体原料')
@@ -4953,16 +4950,21 @@ function I.identify(catalog, counts)
     local partial
     for _, p in ipairs(catalog.patterns) do
         if subset(counts, p.inputs) then
-            partial = true
             if subset(p.inputs, counts) then
                 return p
             end
+            -- The catalog excludes nested input sets. Two candidates are ambiguous.
+            if partial then
+                return nil
+            end
+            partial = p
         end
     end
     assert(
         partial,
         '公共原料子网中有无法识别或混入其他配方的原料，已停止接单；请核对原料和处理样板'
     )
+    return partial
 end
 -- A stopped admission gate leaves k complete vectors plus at most one partial vector.
 -- The largest ceil(r_i/v_i) includes that accepted partial delivery; floor-min is ready now.
@@ -4974,10 +4976,24 @@ function I.receipts(pattern, counts)
         complete = math.min(complete, math.floor(n / need))
     end
     assert(
-        complete >= admitted - 1,
+        complete >= admitted - 1 or not subset(pattern.inputs, counts),
         '多份配方原料未到齐，接收库存可能被提前抽取或发生混料'
     )
     return admitted, complete
+end
+
+function I.shortages(catalog, pattern, counts, admitted)
+    local missing = {}
+    for key, need in pairs(pattern.inputs) do
+        local amount = admitted * need - (counts[key] or 0)
+        if amount > 0 then
+            missing[#missing + 1] = { label = catalog.labels[key], count = amount }
+        end
+    end
+    table.sort(missing, function(a, b)
+        return a.label < b.label
+    end)
+    return missing
 end
 return I
 ]=],

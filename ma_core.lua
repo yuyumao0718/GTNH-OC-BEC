@@ -107,22 +107,6 @@ local function checkWrite(result, reason)
     end
 end
 
-function E:subscribe(enabled)
-    if self.subscribed ~= enabled then
-        checkWrite(self.io.proxy(self.input.buffer).setItemEventSubscription(enabled))
-        self.subscribed = enabled
-        if enabled then
-            self.inputDirty = true
-        end
-    end
-end
-
-function E:event(name, address)
-    if name == 'network_item_changed' and address == self.input.buffer and self.subscribed then
-        self.inputDirty = true
-    end
-end
-
 function E:worker(w)
     local cached = self.nodeCache[w.address]
     if not cached or cached.worker ~= w then
@@ -143,7 +127,7 @@ end
 
 function E:requestStop()
     self.stopping = true
-    self.inputDirty = true
+    self.inputAt = nil
     self:gate(true)
 end
 
@@ -178,7 +162,6 @@ function E:pause(starting)
             failure = label .. '失败：' .. tostring(err)
         end
     end
-    attempt('取消原料子网订阅', self.subscribe, self, false)
     attempt('锁定下单接口', self.gate, self, true)
     for i, a in ipairs(self.arrays) do
         if starting then
@@ -261,16 +244,14 @@ end
 
 function E:channel()
     if self.s.admission or #self.s.queue > 0 then
-        self:subscribe(false)
         self:gate(true)
         return
     end
-    self:subscribe(true)
-    if not self.inputDirty and self.now < (self.inputAt or 0) then
+    if self.inputAt and self.now < self.inputAt then
         return
     end
-    self.inputDirty = false
-    self.inputAt = self.now + 10
+    self.inputAt = self.now + 0.5
+    self.missing = nil
     local counts = self:items()
     if not next(counts) then
         self.settledAt = nil
@@ -286,19 +267,19 @@ function E:channel()
     end
     local p = self.I.identify(self.catalog, counts)
     if not p then
-        self.status[self.input.id] = '等待原料到齐'
+        self.status[self.input.id] = '等待原料到齐，暂时无法区分样板'
         return
     end
     local count, complete = self.I.receipts(p, counts)
     if count ~= complete then
+        self.missing = self.I.shortages(self.catalog, p, counts, count)
         self.status[self.input.id] = '等待原料到齐'
         return
     end
     self.s.patterns[p.key] = self.s.patterns[p.key] or {}
     self.s.patterns[p.key].pattern = p
     self.s.queue[1] = { key = p.key, count = count }
-    self.settledAt = nil
-    self:subscribe(false)
+    self.settledAt, self.inputAt = nil, nil
 end
 
 function E:remaining(s, visit)
@@ -1438,7 +1419,7 @@ function E:drain()
             return false
         end
     end
-    if next(self:items()) then
+    if self.settledAt or next(self:items()) then
         return false
     end
     for _, a in ipairs(self.arrays) do

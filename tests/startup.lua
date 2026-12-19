@@ -155,7 +155,6 @@ for _, arrays in ipairs({ 1, 6, 10, 30 }) do
     end
     w.e:requestStop()
     assert(w.e:drain())
-    w.e:subscribe(false)
     local previous = U.copy(w.cfg)
     calls = {}
     w.cfg.singularityWait = 600

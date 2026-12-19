@@ -169,7 +169,6 @@ local ok, err = xpcall(function()
         local function input(timeout)
             local ev = table.pack(pull(timeout))
             while ev[1] do
-                engine:event(ev[1], ev[2])
                 local action = screen():runtimeEvent(table.unpack(ev, 1, ev.n))
                 if action == 'interrupt' then
                     editing = false
@@ -239,7 +238,6 @@ local ok, err = xpcall(function()
         if interrupted then
             break
         end
-        engine:subscribe(false)
         engine.save()
         engine = nil
         if not editing then

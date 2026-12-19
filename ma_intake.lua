@@ -53,13 +53,16 @@ function I.singularity(outputs)
     end
 end
 
-local function patternItems(stacks, message)
+local function patternItems(stacks, message, labels)
     local counts, label = {}
     for _, s in pairs(stacks) do
         if s.name and (s.amount or s.size) > 0 then
             assert(s.damage ~= nil and not s.fluidPacket, message)
             local key = I.key(s)
             counts[key] = (counts[key] or 0) + s.size
+            if labels then
+                labels[key] = s.label or s.name .. ':' .. s.damage
+            end
             label = label or s.label or s.name
         end
     end
@@ -67,12 +70,13 @@ local function patternItems(stacks, message)
 end
 
 function I.catalog(patterns)
-    local result = { patterns = {} }
+    local result = { patterns = {}, labels = {} }
     for slot, p in pairs(patterns) do
         assert(p.isCraftable == false, '请将槽位 ' .. slot .. ' 中的样板设为处理样板')
         local inputs = patternItems(
             p.inputs,
-            '处理样板的输入只能包含固体原料，请删除流体输入'
+            '处理样板的输入只能包含固体原料，请删除流体输入',
+            result.labels
         )
         local outputs, label = patternItems(p.outputs, '处理样板的输出必须是物品')
         assert(next(inputs), '槽位 ' .. slot .. ' 中的样板未填写固体原料')
@@ -105,16 +109,21 @@ function I.identify(catalog, counts)
     local partial
     for _, p in ipairs(catalog.patterns) do
         if subset(counts, p.inputs) then
-            partial = true
             if subset(p.inputs, counts) then
                 return p
             end
+            -- The catalog excludes nested input sets. Two candidates are ambiguous.
+            if partial then
+                return nil
+            end
+            partial = p
         end
     end
     assert(
         partial,
         '公共原料子网中有无法识别或混入其他配方的原料，已停止接单；请核对原料和处理样板'
     )
+    return partial
 end
 -- A stopped admission gate leaves k complete vectors plus at most one partial vector.
 -- The largest ceil(r_i/v_i) includes that accepted partial delivery; floor-min is ready now.
@@ -126,9 +135,23 @@ function I.receipts(pattern, counts)
         complete = math.min(complete, math.floor(n / need))
     end
     assert(
-        complete >= admitted - 1,
+        complete >= admitted - 1 or not subset(pattern.inputs, counts),
         '多份配方原料未到齐，接收库存可能被提前抽取或发生混料'
     )
     return admitted, complete
+end
+
+function I.shortages(catalog, pattern, counts, admitted)
+    local missing = {}
+    for key, need in pairs(pattern.inputs) do
+        local amount = admitted * need - (counts[key] or 0)
+        if amount > 0 then
+            missing[#missing + 1] = { label = catalog.labels[key], count = amount }
+        end
+    end
+    table.sort(missing, function(a, b)
+        return a.label < b.label
+    end)
+    return missing
 end
 return I

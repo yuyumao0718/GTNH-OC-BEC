@@ -193,6 +193,36 @@ for _, size in ipairs({ { 80, 25 }, { 120, 38 }, { 160, 50 } }) do
     end
 
     local make = assert(loadfile(ROOT .. 'tests/simplified.lua'))('fixture')
+    do
+        local wave, stock = dofile(ROOT .. 'tests/waveguide.lua')
+        e, r = wave.e, wave.r
+        assert(wave.closed and #e.s.queue == 0 and #e.missing == 2)
+        ui.tab = 1
+        ui:runtime(e, r)
+        assert(text():find('缺少 2 种原料，按 3 查看明细', 1, true))
+        ui.tab = 3
+        ui:runtime(e, r)
+        compareFull()
+        assert(text():find('缺少 4 个  中立合金箔', 1, true))
+        assert(text():find('缺少 8 个  静寂合金螺丝', 1, true))
+        assert(not text():find('等待 AE 下单', 1, true))
+        stock[5].size = stock[5].size + 8
+        e.now = e.inputAt
+        e:channel()
+        ui:runtime(e, r)
+        compareFull()
+        assert(not text():find('静寂合金螺丝', 1, true) and #e.missing == 1)
+        stock[4].size = stock[4].size + 4
+        e.now = e.inputAt
+        e:channel()
+        assert(not e.missing and #e.s.queue == 1 and e.s.queue[1].count == 1344904)
+        e:schedule()
+        ui:runtime(e, r)
+        compareFull()
+        assert(not text():find('缺少', 1, true) and #e.s.admission.members == 6)
+        assert(not e.s.patterns[e.s.arrays.a1.batch.key].pattern.labels)
+    end
+
     local w = make(2, 32, { nodes = 16, stageTicks = 300 })
     w.cfg.fieldLimit = 1e9
     w.stock.entangled_neutronium = 1e8

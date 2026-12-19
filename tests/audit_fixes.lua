@@ -600,6 +600,15 @@ do
     assert(I.identify(catalog, I.inventory(pattern({ 'a' }).inputs)) == nil)
     assert(I.identify(catalog, I.inventory(a.inputs)).inputs[I.key(a.inputs[2])] == 1)
     assert(not pcall(I.identify, catalog, I.inventory(pattern({ 'a', 'b', 'c' }).inputs)))
+    -- A unique partial order can name a material even if none has arrived yet.
+    local partial = I.inventory({ { name = 'b', size = 100, damage = 0 } })
+    local p = I.identify(catalog, partial)
+    local total, complete = I.receipts(p, partial)
+    assert(total == 100 and complete == 0)
+    local missing = I.shortages(catalog, p, partial, total)
+    assert(#missing == 1 and missing[1].label == 'a:0' and missing[1].count == 100)
+    partial[I.key(a.inputs[1])] = 97
+    assert(not pcall(I.receipts, p, partial), 'mixed deliveries still require inspection')
 end
 print(
     '  PASS catalog uniqueness still rejects ambiguous templates; partial and mixed deliveries stay distinct'

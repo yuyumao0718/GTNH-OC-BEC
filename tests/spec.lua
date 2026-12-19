@@ -44,7 +44,6 @@ local function world(arrayCount, orders, options)
         feedCells = {},
         inputOwner = {},
         producedBy = {},
-        signals = {},
     }
     local cfg = C.defaults()
     cfg.storage = 'storage'
@@ -98,9 +97,6 @@ local function world(arrayCount, orders, options)
         end,
     }
     w.components.receiver = {
-        setItemEventSubscription = function(enabled)
-            w.subscribed = enabled
-        end,
         getItemsInNetwork = function()
             local c = w.inventories.receiver.slots[1]
             return items(c and c.contents or 0)
@@ -413,12 +409,6 @@ local function world(arrayCount, orders, options)
                 end
             end
         end
-        local cell = w.inventories.receiver.slots[1]
-        local input = tostring(cell and cell.contents or 0) .. ':' .. (w.inputName or 'input')
-        if input ~= w.lastInput and w.subscribed then
-            w.signals[#w.signals + 1] = { 'network_item_changed', 'receiver' }
-        end
-        w.lastInput = input
     end
     function w.boot(state, previousCfg)
         w.state = state or {}
@@ -442,9 +432,6 @@ local function world(arrayCount, orders, options)
     end
     function w.tick()
         w.advance()
-        while #w.signals > 0 do
-            w.e:event(table.unpack(table.remove(w.signals, 1)))
-        end
         w.e:tick()
         if w.e.ready and w.e.recovered then
             w.r:tick()
