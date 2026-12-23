@@ -12,8 +12,8 @@
 
 ```sh
 cd /home
-wget -f https://github.xutongxin.me/https://raw.githubusercontent.com/yuyumao0718/GTNH-OC-BEC/main/install/multi_install.lua install.lua
-lua install.lua
+wget -f https://github.xutongxin.me/https://raw.githubusercontent.com/yuyumao0718/GTNH-OC-BEC/main/install/multi_install.lua bec_install.lua
+lua bec_install.lua
 cd /home/bec
 bec_multi.lua setup
 ```
@@ -21,7 +21,7 @@ bec_multi.lua setup
 如需从 GitHub 直连下载，将上面的 `wget` 换成这一行。
 
 ```sh
-wget -f https://raw.githubusercontent.com/yuyumao0718/GTNH-OC-BEC/main/install/multi_install.lua install.lua
+wget -f https://raw.githubusercontent.com/yuyumao0718/GTNH-OC-BEC/main/install/multi_install.lua bec_install.lua
 ```
 
 也可以下载[离线安装包](multi-array-openos.zip)，将压缩包内 `multi-array/` 下的 13 个 Lua 文件一起放到 OC 的 `/home/bec` 目录，再进入该目录执行 `bec_multi.lua setup`。
