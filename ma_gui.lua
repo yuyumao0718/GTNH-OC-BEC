@@ -451,6 +451,7 @@ function G:runtime(e, refill)
         actionX = actionX + self.u.wlen(action[2]) + 4
     end
     local total, active, done = e.U.total(e.stock), 0, 0
+    local externalRefill = e.cfg.externalRefill
     for _, a in ipairs(e.arrays) do
         local s = e.s.arrays[a.address]
         done = done + s.done
@@ -461,7 +462,9 @@ function G:runtime(e, refill)
     local warning = self:intakeWarning(e)
     local shortage
     if e.missing and self.tab ~= 3 then
-        shortage = '等待原料到齐 · 缺少 ' .. #e.missing .. ' 种原料，按 3 查看明细'
+        shortage = '等待原料到齐 · 缺少 '
+            .. #e.missing
+            .. ' 种原料，按 3 查看明细'
     end
     self:put(
         2,
@@ -483,8 +486,8 @@ function G:runtime(e, refill)
             .. #e.arrays
             .. '  |  排队 '
             .. #e.s.queue
-            .. '  |  纠缠装置 '
-            .. #e.cfg.generators
+            .. '  |  '
+            .. (externalRefill and '预缓存由外部控制' or '纠缠装置 ' .. #e.cfg.generators)
             .. '  |  本次完成 '
             .. exact(done)
             .. ' 份',
@@ -507,9 +510,9 @@ function G:runtime(e, refill)
     if self.tab == 1 then
         list, precaching = {}, {}
         local known, extras = {}, {}
-        for _, b in ipairs(e.cfg.bands) do
-            local id = e.M.byName[b.material].condensate
-            list[#list + 1] = { id = id, band = b }
+        for _, b in ipairs(externalRefill and e.M or e.cfg.bands) do
+            local id = externalRefill and b.condensate or e.M.byName[b.material].condensate
+            list[#list + 1] = { id = id, band = not externalRefill and b }
             known[id] = true
         end
         for id in pairs(e.stock) do
@@ -581,8 +584,8 @@ function G:runtime(e, refill)
         )
         if self.tab == 1 then
             self:put(left - 38, 8, '现存', 12, ink.dim)
-            self:put(left - 25, 8, '预缓存目标', 12, ink.dim)
-            self:put(left - 12, 8, '状态', 12, ink.dim)
+            self:put(left - 25, 8, externalRefill and '已预留' or '预缓存目标', 12, ink.dim)
+            self:put(left - 12, 8, externalRefill and '可用' or '状态', 12, ink.dim)
         end
         for i = first, math.min(#list, first + self.perPage - 1) do
             local y = 9 + i - first
@@ -594,21 +597,26 @@ function G:runtime(e, refill)
             if self.tab == 1 then
                 local have = e.stock[r.id] or 0
                 local reserve = e.reserved[r.id] or 0
-                local status = have < reserve and '库存不足'
-                    or r.band and precaching[r.band.material] and '正在预缓存'
-                    or r.band and (have - reserve <= r.band.low or refill.s.active[r.band.material]) and '等待预缓存'
-                    or '充足'
                 self:put(2, y, prefix .. e.M.name(r.id, true), left - 42, ink.text, bg)
                 self:put(left - 38, y, amount(have), 12, ink.cyan, bg)
-                self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
-                self:put(
-                    left - 12,
-                    y,
-                    status,
-                    12,
-                    status == '充足' and ink.green or ink.amber,
-                    bg
-                )
+                if externalRefill then
+                    self:put(left - 25, y, amount(reserve), 12, ink.dim, bg)
+                    self:put(left - 12, y, amount(e.free[r.id] or 0), 12, ink.cyan, bg)
+                else
+                    local status = have < reserve and '库存不足'
+                        or r.band and precaching[r.band.material] and '正在预缓存'
+                        or r.band and (have - reserve <= r.band.low or refill.s.active[r.band.material]) and '等待预缓存'
+                        or '充足'
+                    self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
+                    self:put(
+                        left - 12,
+                        y,
+                        status,
+                        12,
+                        status == '充足' and ink.green or ink.amber,
+                        bg
+                    )
+                end
             elseif self.tab == 2 then
                 local s = e.s.arrays[r.address]
                 local b = s.batch
@@ -674,8 +682,10 @@ function G:runtime(e, refill)
             self:put(
                 2,
                 h - 3,
-                row.band
-                        and '下限 ' .. exact(row.band.low) .. ' / 目标 ' .. exact(row.band.high) .. ' L'
+                externalRefill and '可用 ' .. exact(e.free[row.id] or 0) .. ' L'
+                    or row.band and '下限 ' .. exact(row.band.low) .. ' / 目标 ' .. exact(
+                        row.band.high
+                    ) .. ' L'
                     or '未设置预缓存',
                 w - 3,
                 ink.dim

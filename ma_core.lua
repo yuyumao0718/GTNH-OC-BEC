@@ -35,7 +35,6 @@ function E.new(cfg, state, io, modules)
         filterNames = {},
         collectAt = {},
         supported = {},
-        bands = {},
     }, E)
     local learned = {}
     for key, meta in pairs(state.patterns or {}) do
@@ -62,8 +61,11 @@ function E.new(cfg, state, io, modules)
         io.save({ patterns = patterns })
     end
     self.log = modules.Log.new(cfg, io.proxy, self.U)
-    for _, b in ipairs(cfg.bands) do
-        self.bands[self.M.byName[b.material].condensate] = true
+    if not cfg.externalRefill then
+        self.bands = {}
+        for _, b in ipairs(cfg.bands) do
+            self.bands[self.M.byName[b.material].condensate] = true
+        end
     end
     if not cfg.externalBees then
         self.beeNodes, self.beeProbes = {}, {}
@@ -209,8 +211,12 @@ function E:check()
         self:startup('检查观测阵列', a, i - 1, #self.arrays)
         assert(self.io.proxy(a.diode).hasWork(), '请先启动麦克斯韦门：' .. a.address)
     end
-    self:startup('检查约束场', '检查运行状态与凝聚物库存')
+    self:startup('检查约束场', '检查运行状态与场强容量')
     assert(self.storage.hasWork(), '请先启动约束场并持续供电')
+    if self.cfg.externalRefill then
+        self.cfg.fieldLimit = self.storage.getFieldStrength()
+        return
+    end
     assert(
         self.U.total(self.storage.getStoredCondensate()) <= self.cfg.fieldLimit,
         '凝聚物库存超过设置的场强容量'
@@ -235,7 +241,7 @@ function E:start(previousCfg)
     if not self.cfg.externalBees then
         self:scanBees()
     end
-    if self.storage.getFieldStrength() ~= self.cfg.fieldLimit then
+    if not self.cfg.externalRefill and self.storage.getFieldStrength() ~= self.cfg.fieldLimit then
         self.storage.setFieldStrength(self.cfg.fieldLimit)
     end
     self.fieldProgress = self.storage.getWorkProgress()
@@ -949,17 +955,19 @@ function E:filters(a, unit)
 end
 
 function E:support(a, meta)
-    -- With external control, only the global condensate settings matter.
+    -- Check each recipe once per managed pool, or once globally with external bees.
     local group = self.cfg.externalBees or a.beePool
     local checked = self.supported[meta]
     if checked and checked[group] then
         return
     end
-    for name in pairs(meta.unit) do
-        assert(
-            self.bands[name],
-            '请在第 1 页“预缓存纠缠流体配置”中启用 ' .. self.M.name(name)
-        )
+    if self.bands then
+        for name in pairs(meta.unit) do
+            assert(
+                self.bands[name],
+                '请在第 1 页“预缓存纠缠流体配置”中启用 ' .. self.M.name(name)
+            )
+        end
     end
     assert(self:poolSupports(a, meta), '蜂群池中没有适用于该配方的蜂群')
     checked = checked or {}
@@ -1437,9 +1445,11 @@ function E:drain()
             return false
         end
     end
-    for _, feed in pairs(self.s.refill.feeds) do
-        if feed.loading then
-            return false
+    if self.s.refill then
+        for _, feed in pairs(self.s.refill.feeds) do
+            if feed.loading then
+                return false
+            end
         end
     end
     if self.settledAt or next(self:items()) then

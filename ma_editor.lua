@@ -8,6 +8,7 @@ local tabs = {
     '下单 ME 接口配置',
 }
 local sides = { '下', '上', '北', '南', '西', '东' }
+local modes = { refill = 'externalRefill', bees = 'externalBees' }
 local fluidLabels =
     { enabled = '启用预缓存', low = '库存下限 L', high = '预缓存目标 L' }
 local function find(list, key, value)
@@ -46,13 +47,13 @@ function F.new(ui, cfg, component, save)
     for _, f in ipairs(ui.C.schema) do
         self.schema[f.key] = f
     end
-    self.feedDraft = ui.C.newRecord(self.schema.feeds.fields)
-    self.feedDraft.id = '预缓存设备-1'
     if #cfg.channels == 0 then
         self:record('channels')
     end
     self:scanDevices()
-    self.fluidRows = {}
+    if not cfg.externalRefill then
+        self:prepareRefill()
+    end
     if not cfg.externalBees and #cfg.beePools == 1 then
         for _, a in ipairs(cfg.arrays) do
             if a.beePool == '' then
@@ -60,7 +61,15 @@ function F.new(ui, cfg, component, save)
             end
         end
     end
-    for _, m in ipairs(ui.M) do
+    return self
+end
+
+function F:prepareRefill()
+    local cfg = self.cfg
+    self.feedDraft = self.ui.C.newRecord(self.schema.feeds.fields)
+    self.feedDraft.id = '预缓存设备-1'
+    self.fluidRows = {}
+    for _, m in ipairs(self.ui.M) do
         self.fluidRows[#self.fluidRows + 1] = find(cfg.bands, 'material', m.source)
             or {
                 material = m.source,
@@ -68,7 +77,6 @@ function F.new(ui, cfg, component, save)
                 high = math.min(2000000, cfg.fieldLimit),
             }
     end
-    return self
 end
 
 function F:changed()
@@ -240,7 +248,10 @@ function F:objects()
         out[#out + 1] = { kind = kind, value = value, label = label, box = box }
     end
     if self.tab == 1 then
-        add('generators', self.cfg.generators, '纠缠装置')
+        add('generators', self.cfg.generators, '预缓存控制')
+        if self.cfg.externalRefill then
+            return out
+        end
         for _, f in ipairs(self:feeds()) do
             add('feed', f, '预缓存设备')
         end
@@ -325,10 +336,15 @@ function F:form(fluidIndex)
     local function virtual(label, kind, get, set, source)
         add({ label = label, kind = kind, get = get, set = set, source = source })
     end
+    local function mode(id)
+        add({ kind = 'mode', id = id, label = self.schema[modes[id]].label })
+    end
     if o.kind == 'field' then
         field('约束场设备', x, 'storage', 'choice', 'device:bec_storage')
-        field('约束场强度 L', x, 'fieldLimit', 'number', nil, 1)
-        add({ kind = 'beeMode', label = self.schema.externalBees.label })
+        if not self.cfg.externalRefill then
+            field('约束场强度 L', x, 'fieldLimit', 'number', nil, 1)
+        end
+        mode('bees')
     elseif o.kind == 'fluids' then
         title(self.ui.M.name(x.material))
         virtual(fluidLabels.enabled, 'boolean', function()
@@ -346,6 +362,11 @@ function F:form(fluidIndex)
             field(spec[1], x, spec[2], 'number', nil, spec[3])
         end
     elseif o.kind == 'generators' then
+        mode('refill')
+        if self.cfg.externalRefill then
+            return rows
+        end
+        title('纠缠装置')
         local available = {}
         for _, d in ipairs(self.devices) do
             if self.ui.C.matches(d, 'generator') then
@@ -623,7 +644,7 @@ end
 
 function F:beeTransposerPicker(f, bindSingle)
     local cfg = self.cfg
-    local boundIds = self.ui.C.bindingIds(cfg.arrays, cfg.feeds)
+    local boundIds = self.ui.C.activeBindings(cfg, cfg.arrays)
     local used = {}
     for _, inv in ipairs(cfg.inventories) do
         if boundIds[inv.id] then
@@ -751,7 +772,7 @@ function F:activate(f, button)
             end,
             choose = f.set,
         }
-    elseif f.kind ~= 'heading' then
+    elseif f.kind == 'text' or f.kind == 'number' then
         self:begin(f)
     end
 end
@@ -818,6 +839,7 @@ function F:act(action, button)
         return
     end
     local o, list = self:object()
+    local mode, choice = action:match('^(%a+):(%a+)$')
     if action == 'clear-recipes' then
         self.popup = {
             title = '清除全部配方加工记录？',
@@ -846,10 +868,14 @@ function F:act(action, button)
         self.popup = nil
     elseif action:match('^field:') then
         self:activate(self:form()[tonumber(action:sub(7))], button)
-    elseif action == 'bees:oc' or action == 'bees:external' then
-        local external = action == 'bees:external'
-        if self.cfg.externalBees ~= external then
-            self.cfg.externalBees = external
+    elseif modes[mode] then
+        local key = modes[mode]
+        local external = choice == 'external'
+        if self.cfg[key] ~= external then
+            self.cfg[key] = external
+            if mode == 'refill' and not external and not self.fluidRows then
+                self:prepareRefill()
+            end
             self:changed()
         end
     elseif action:match('^fluid:') then
@@ -863,12 +889,14 @@ function F:act(action, button)
         end
     elseif action == 'save' then
         local ok, err = pcall(function()
-            for _, band in ipairs(self.cfg.bands) do
-                self:feedCell(self:feeds()[1], band.material, true)
-            end
-            for _, feed in ipairs(self.cfg.feeds) do
-                for _, cell in ipairs(feed.cells) do
-                    self:placeFeedCell(feed, cell)
+            if not self.cfg.externalRefill then
+                for _, band in ipairs(self.cfg.bands) do
+                    self:feedCell(self:feeds()[1], band.material, true)
+                end
+                for _, feed in ipairs(self.cfg.feeds) do
+                    for _, cell in ipairs(feed.cells) do
+                        self:placeFeedCell(feed, cell)
+                    end
                 end
             end
             local progress = self.save.progress and self.save.progress()
@@ -1500,9 +1528,10 @@ function F:draw()
                 ui:put(x, y, f.label, labelWidth, ink.text)
                 local vx = stride == 1 and x + labelWidth or x
                 local vy = stride == 1 and y or y + 1
-                if f.kind == 'beeMode' then
-                    ui:button('bees:oc', vx, vy, 'OC 控制', not self.cfg.externalBees)
-                    ui:button('bees:external', vx + 11, vy, '外部控制', self.cfg.externalBees)
+                if f.kind == 'mode' then
+                    local external = self.cfg[modes[f.id]]
+                    ui:button(f.id .. ':oc', vx, vy, 'OC 控制', not external)
+                    ui:button(f.id .. ':external', vx + 11, vy, '外部控制', external)
                 else
                     local editing = self.edit and self.edit.field.index == i
                     ui:control(

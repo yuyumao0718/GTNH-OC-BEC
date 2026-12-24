@@ -154,13 +154,9 @@ local ok, err = xpcall(function()
                 return
             end
             Refill.new(engine)
-            print(
-                '检查通过：'
-                    .. #engine.arrays
-                    .. ' 台阵列，'
-                    .. #cfg.generators
-                    .. ' 台纠缠装置。'
-            )
+            local supply = cfg.externalRefill and '预缓存由外部控制'
+                or #cfg.generators .. ' 台纠缠装置'
+            print('检查通过：' .. #engine.arrays .. ' 台阵列，' .. supply .. '。')
             return
         end
         command = 'run'
@@ -237,7 +233,7 @@ local ok, err = xpcall(function()
             if interrupted then
                 break
             end
-            if engine.ready and engine.recovered then
+            if refill and engine.ready and engine.recovered then
                 refill:tick()
             end
             if stopping and engine:drain() then
@@ -326,6 +322,7 @@ local managedArrayFields = arrayFields(
 C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
+    field('externalRefill', '预缓存控制方式', 'boolean', false),
     field('externalBees', '蜂群切换方式', 'boolean', false),
     num('singularityWait', '算力奇点等待阈值（秒）', 300, 1),
     num('intakeTimeout', '取料超时定位（秒，0 关闭）', 10),
@@ -530,6 +527,10 @@ function C.bindingIds(arrays, feeds)
     return inventoryIds, poolIds
 end
 
+function C.activeBindings(cfg, arrays)
+    return C.bindingIds(cfg.externalBees and {} or arrays, cfg.externalRefill and {} or cfg.feeds)
+end
+
 function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
@@ -541,8 +542,11 @@ function C.validate(cfg, component, U, progress)
     local kinds = {}
     checked.arrays = C.connectedArrays(cfg, component, kinds)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
-    local managed = cfg.externalBees and {} or checked.arrays
-    local inventoryIds, poolIds = C.bindingIds(managed, cfg.feeds)
+    -- Keep the saved wiring for switching back, but run only the selected controllers.
+    if cfg.externalRefill then
+        checked.generators, checked.feeds, checked.bands = {}, {}, {}
+    end
+    local inventoryIds, poolIds = C.activeBindings(cfg, checked.arrays)
     local function referenced(records, ids)
         local result = {}
         for _, value in ipairs(records) do
@@ -598,7 +602,9 @@ function C.validate(cfg, component, U, progress)
                     visit(children, x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
                 end
             elseif f.kind == 'number' then
-                assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
+                if f.key ~= 'fieldLimit' or not cfg.externalRefill then
+                    assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
+                end
             elseif f.kind == 'boolean' then
                 assert(type(v) == 'boolean', p .. '未设置')
             else
@@ -622,7 +628,7 @@ function C.validate(cfg, component, U, progress)
         end
         return index
     end
-    local inv, feeds, pools = byId(checked.inventories), byId(cfg.feeds), byId(checked.beePools)
+    local inv, feeds, pools = byId(checked.inventories), byId(checked.feeds), byId(checked.beePools)
     local nodes, ports, owners, arrays, diodes = {}, {}, {}, {}, {}
     local function face(p)
         return p.transposer .. ':' .. p.side
@@ -670,7 +676,7 @@ function C.validate(cfg, component, U, progress)
             nodes[n.address] = true
         end
     end
-    for _, a in ipairs(managed) do
+    for _, a in ipairs(cfg.externalBees and {} or checked.arrays) do
         local pool = assert(pools[a.beePool], '请选择使用的蜂群池：' .. a.address)
         local boxes = {}
         local load, unload = port(a.loadPort), port(a.unloadPort)
@@ -701,7 +707,7 @@ function C.validate(cfg, component, U, progress)
         end
     end
     local band = {}
-    for _, b in ipairs(cfg.bands) do
+    for _, b in ipairs(checked.bands) do
         assert(
             not band[b.material] and b.high > b.low and b.high <= cfg.fieldLimit,
             '流体重复配置，或预缓存目标不满足：下限 < 目标 ≤ 场强容量'
@@ -709,14 +715,14 @@ function C.validate(cfg, component, U, progress)
         band[b.material] = true
     end
     local gen, assigned = {}, {}
-    for _, g in ipairs(cfg.generators) do
+    for _, g in ipairs(checked.generators) do
         assert(
             feeds[g.feed] and not gen[g.address],
             '纠缠装置重复配置，或未配置对应的预缓存设备'
         )
         gen[g.address], assigned[g.feed] = true, true
     end
-    for _, f in ipairs(cfg.feeds) do
+    for _, f in ipairs(checked.feeds) do
         local ioPort = port(f.io)
         local portFace = face(ioPort)
         assert(
@@ -789,7 +795,6 @@ function E.new(cfg, state, io, modules)
         filterNames = {},
         collectAt = {},
         supported = {},
-        bands = {},
     }, E)
     local learned = {}
     for key, meta in pairs(state.patterns or {}) do
@@ -816,8 +821,11 @@ function E.new(cfg, state, io, modules)
         io.save({ patterns = patterns })
     end
     self.log = modules.Log.new(cfg, io.proxy, self.U)
-    for _, b in ipairs(cfg.bands) do
-        self.bands[self.M.byName[b.material].condensate] = true
+    if not cfg.externalRefill then
+        self.bands = {}
+        for _, b in ipairs(cfg.bands) do
+            self.bands[self.M.byName[b.material].condensate] = true
+        end
     end
     if not cfg.externalBees then
         self.beeNodes, self.beeProbes = {}, {}
@@ -963,8 +971,12 @@ function E:check()
         self:startup('检查观测阵列', a, i - 1, #self.arrays)
         assert(self.io.proxy(a.diode).hasWork(), '请先启动麦克斯韦门：' .. a.address)
     end
-    self:startup('检查约束场', '检查运行状态与凝聚物库存')
+    self:startup('检查约束场', '检查运行状态与场强容量')
     assert(self.storage.hasWork(), '请先启动约束场并持续供电')
+    if self.cfg.externalRefill then
+        self.cfg.fieldLimit = self.storage.getFieldStrength()
+        return
+    end
     assert(
         self.U.total(self.storage.getStoredCondensate()) <= self.cfg.fieldLimit,
         '凝聚物库存超过设置的场强容量'
@@ -989,7 +1001,7 @@ function E:start(previousCfg)
     if not self.cfg.externalBees then
         self:scanBees()
     end
-    if self.storage.getFieldStrength() ~= self.cfg.fieldLimit then
+    if not self.cfg.externalRefill and self.storage.getFieldStrength() ~= self.cfg.fieldLimit then
         self.storage.setFieldStrength(self.cfg.fieldLimit)
     end
     self.fieldProgress = self.storage.getWorkProgress()
@@ -1703,17 +1715,19 @@ function E:filters(a, unit)
 end
 
 function E:support(a, meta)
-    -- With external control, only the global condensate settings matter.
+    -- Check each recipe once per managed pool, or once globally with external bees.
     local group = self.cfg.externalBees or a.beePool
     local checked = self.supported[meta]
     if checked and checked[group] then
         return
     end
-    for name in pairs(meta.unit) do
-        assert(
-            self.bands[name],
-            '请在第 1 页“预缓存纠缠流体配置”中启用 ' .. self.M.name(name)
-        )
+    if self.bands then
+        for name in pairs(meta.unit) do
+            assert(
+                self.bands[name],
+                '请在第 1 页“预缓存纠缠流体配置”中启用 ' .. self.M.name(name)
+            )
+        end
     end
     assert(self:poolSupports(a, meta), '蜂群池中没有适用于该配方的蜂群')
     checked = checked or {}
@@ -2191,9 +2205,11 @@ function E:drain()
             return false
         end
     end
-    for _, feed in pairs(self.s.refill.feeds) do
-        if feed.loading then
-            return false
+    if self.s.refill then
+        for _, feed in pairs(self.s.refill.feeds) do
+            if feed.loading then
+                return false
+            end
         end
     end
     if self.settledAt or next(self:items()) then
@@ -2344,6 +2360,7 @@ local tabs = {
     '下单 ME 接口配置',
 }
 local sides = { '下', '上', '北', '南', '西', '东' }
+local modes = { refill = 'externalRefill', bees = 'externalBees' }
 local fluidLabels =
     { enabled = '启用预缓存', low = '库存下限 L', high = '预缓存目标 L' }
 local function find(list, key, value)
@@ -2382,13 +2399,13 @@ function F.new(ui, cfg, component, save)
     for _, f in ipairs(ui.C.schema) do
         self.schema[f.key] = f
     end
-    self.feedDraft = ui.C.newRecord(self.schema.feeds.fields)
-    self.feedDraft.id = '预缓存设备-1'
     if #cfg.channels == 0 then
         self:record('channels')
     end
     self:scanDevices()
-    self.fluidRows = {}
+    if not cfg.externalRefill then
+        self:prepareRefill()
+    end
     if not cfg.externalBees and #cfg.beePools == 1 then
         for _, a in ipairs(cfg.arrays) do
             if a.beePool == '' then
@@ -2396,7 +2413,15 @@ function F.new(ui, cfg, component, save)
             end
         end
     end
-    for _, m in ipairs(ui.M) do
+    return self
+end
+
+function F:prepareRefill()
+    local cfg = self.cfg
+    self.feedDraft = self.ui.C.newRecord(self.schema.feeds.fields)
+    self.feedDraft.id = '预缓存设备-1'
+    self.fluidRows = {}
+    for _, m in ipairs(self.ui.M) do
         self.fluidRows[#self.fluidRows + 1] = find(cfg.bands, 'material', m.source)
             or {
                 material = m.source,
@@ -2404,7 +2429,6 @@ function F.new(ui, cfg, component, save)
                 high = math.min(2000000, cfg.fieldLimit),
             }
     end
-    return self
 end
 
 function F:changed()
@@ -2576,7 +2600,10 @@ function F:objects()
         out[#out + 1] = { kind = kind, value = value, label = label, box = box }
     end
     if self.tab == 1 then
-        add('generators', self.cfg.generators, '纠缠装置')
+        add('generators', self.cfg.generators, '预缓存控制')
+        if self.cfg.externalRefill then
+            return out
+        end
         for _, f in ipairs(self:feeds()) do
             add('feed', f, '预缓存设备')
         end
@@ -2661,10 +2688,15 @@ function F:form(fluidIndex)
     local function virtual(label, kind, get, set, source)
         add({ label = label, kind = kind, get = get, set = set, source = source })
     end
+    local function mode(id)
+        add({ kind = 'mode', id = id, label = self.schema[modes[id]].label })
+    end
     if o.kind == 'field' then
         field('约束场设备', x, 'storage', 'choice', 'device:bec_storage')
-        field('约束场强度 L', x, 'fieldLimit', 'number', nil, 1)
-        add({ kind = 'beeMode', label = self.schema.externalBees.label })
+        if not self.cfg.externalRefill then
+            field('约束场强度 L', x, 'fieldLimit', 'number', nil, 1)
+        end
+        mode('bees')
     elseif o.kind == 'fluids' then
         title(self.ui.M.name(x.material))
         virtual(fluidLabels.enabled, 'boolean', function()
@@ -2682,6 +2714,11 @@ function F:form(fluidIndex)
             field(spec[1], x, spec[2], 'number', nil, spec[3])
         end
     elseif o.kind == 'generators' then
+        mode('refill')
+        if self.cfg.externalRefill then
+            return rows
+        end
+        title('纠缠装置')
         local available = {}
         for _, d in ipairs(self.devices) do
             if self.ui.C.matches(d, 'generator') then
@@ -2959,7 +2996,7 @@ end
 
 function F:beeTransposerPicker(f, bindSingle)
     local cfg = self.cfg
-    local boundIds = self.ui.C.bindingIds(cfg.arrays, cfg.feeds)
+    local boundIds = self.ui.C.activeBindings(cfg, cfg.arrays)
     local used = {}
     for _, inv in ipairs(cfg.inventories) do
         if boundIds[inv.id] then
@@ -3087,7 +3124,7 @@ function F:activate(f, button)
             end,
             choose = f.set,
         }
-    elseif f.kind ~= 'heading' then
+    elseif f.kind == 'text' or f.kind == 'number' then
         self:begin(f)
     end
 end
@@ -3154,6 +3191,7 @@ function F:act(action, button)
         return
     end
     local o, list = self:object()
+    local mode, choice = action:match('^(%a+):(%a+)$')
     if action == 'clear-recipes' then
         self.popup = {
             title = '清除全部配方加工记录？',
@@ -3182,10 +3220,14 @@ function F:act(action, button)
         self.popup = nil
     elseif action:match('^field:') then
         self:activate(self:form()[tonumber(action:sub(7))], button)
-    elseif action == 'bees:oc' or action == 'bees:external' then
-        local external = action == 'bees:external'
-        if self.cfg.externalBees ~= external then
-            self.cfg.externalBees = external
+    elseif modes[mode] then
+        local key = modes[mode]
+        local external = choice == 'external'
+        if self.cfg[key] ~= external then
+            self.cfg[key] = external
+            if mode == 'refill' and not external and not self.fluidRows then
+                self:prepareRefill()
+            end
             self:changed()
         end
     elseif action:match('^fluid:') then
@@ -3199,12 +3241,14 @@ function F:act(action, button)
         end
     elseif action == 'save' then
         local ok, err = pcall(function()
-            for _, band in ipairs(self.cfg.bands) do
-                self:feedCell(self:feeds()[1], band.material, true)
-            end
-            for _, feed in ipairs(self.cfg.feeds) do
-                for _, cell in ipairs(feed.cells) do
-                    self:placeFeedCell(feed, cell)
+            if not self.cfg.externalRefill then
+                for _, band in ipairs(self.cfg.bands) do
+                    self:feedCell(self:feeds()[1], band.material, true)
+                end
+                for _, feed in ipairs(self.cfg.feeds) do
+                    for _, cell in ipairs(feed.cells) do
+                        self:placeFeedCell(feed, cell)
+                    end
                 end
             end
             local progress = self.save.progress and self.save.progress()
@@ -3836,9 +3880,10 @@ function F:draw()
                 ui:put(x, y, f.label, labelWidth, ink.text)
                 local vx = stride == 1 and x + labelWidth or x
                 local vy = stride == 1 and y or y + 1
-                if f.kind == 'beeMode' then
-                    ui:button('bees:oc', vx, vy, 'OC 控制', not self.cfg.externalBees)
-                    ui:button('bees:external', vx + 11, vy, '外部控制', self.cfg.externalBees)
+                if f.kind == 'mode' then
+                    local external = self.cfg[modes[f.id]]
+                    ui:button(f.id .. ':oc', vx, vy, 'OC 控制', not external)
+                    ui:button(f.id .. ':external', vx + 11, vy, '外部控制', external)
                 else
                     local editing = self.edit and self.edit.field.index == i
                     ui:control(
@@ -4359,6 +4404,7 @@ function G:runtime(e, refill)
         actionX = actionX + self.u.wlen(action[2]) + 4
     end
     local total, active, done = e.U.total(e.stock), 0, 0
+    local externalRefill = e.cfg.externalRefill
     for _, a in ipairs(e.arrays) do
         local s = e.s.arrays[a.address]
         done = done + s.done
@@ -4369,7 +4415,9 @@ function G:runtime(e, refill)
     local warning = self:intakeWarning(e)
     local shortage
     if e.missing and self.tab ~= 3 then
-        shortage = '等待原料到齐 · 缺少 ' .. #e.missing .. ' 种原料，按 3 查看明细'
+        shortage = '等待原料到齐 · 缺少 '
+            .. #e.missing
+            .. ' 种原料，按 3 查看明细'
     end
     self:put(
         2,
@@ -4391,8 +4439,8 @@ function G:runtime(e, refill)
             .. #e.arrays
             .. '  |  排队 '
             .. #e.s.queue
-            .. '  |  纠缠装置 '
-            .. #e.cfg.generators
+            .. '  |  '
+            .. (externalRefill and '预缓存由外部控制' or '纠缠装置 ' .. #e.cfg.generators)
             .. '  |  本次完成 '
             .. exact(done)
             .. ' 份',
@@ -4415,9 +4463,9 @@ function G:runtime(e, refill)
     if self.tab == 1 then
         list, precaching = {}, {}
         local known, extras = {}, {}
-        for _, b in ipairs(e.cfg.bands) do
-            local id = e.M.byName[b.material].condensate
-            list[#list + 1] = { id = id, band = b }
+        for _, b in ipairs(externalRefill and e.M or e.cfg.bands) do
+            local id = externalRefill and b.condensate or e.M.byName[b.material].condensate
+            list[#list + 1] = { id = id, band = not externalRefill and b }
             known[id] = true
         end
         for id in pairs(e.stock) do
@@ -4489,8 +4537,8 @@ function G:runtime(e, refill)
         )
         if self.tab == 1 then
             self:put(left - 38, 8, '现存', 12, ink.dim)
-            self:put(left - 25, 8, '预缓存目标', 12, ink.dim)
-            self:put(left - 12, 8, '状态', 12, ink.dim)
+            self:put(left - 25, 8, externalRefill and '已预留' or '预缓存目标', 12, ink.dim)
+            self:put(left - 12, 8, externalRefill and '可用' or '状态', 12, ink.dim)
         end
         for i = first, math.min(#list, first + self.perPage - 1) do
             local y = 9 + i - first
@@ -4502,21 +4550,26 @@ function G:runtime(e, refill)
             if self.tab == 1 then
                 local have = e.stock[r.id] or 0
                 local reserve = e.reserved[r.id] or 0
-                local status = have < reserve and '库存不足'
-                    or r.band and precaching[r.band.material] and '正在预缓存'
-                    or r.band and (have - reserve <= r.band.low or refill.s.active[r.band.material]) and '等待预缓存'
-                    or '充足'
                 self:put(2, y, prefix .. e.M.name(r.id, true), left - 42, ink.text, bg)
                 self:put(left - 38, y, amount(have), 12, ink.cyan, bg)
-                self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
-                self:put(
-                    left - 12,
-                    y,
-                    status,
-                    12,
-                    status == '充足' and ink.green or ink.amber,
-                    bg
-                )
+                if externalRefill then
+                    self:put(left - 25, y, amount(reserve), 12, ink.dim, bg)
+                    self:put(left - 12, y, amount(e.free[r.id] or 0), 12, ink.cyan, bg)
+                else
+                    local status = have < reserve and '库存不足'
+                        or r.band and precaching[r.band.material] and '正在预缓存'
+                        or r.band and (have - reserve <= r.band.low or refill.s.active[r.band.material]) and '等待预缓存'
+                        or '充足'
+                    self:put(left - 25, y, amount(r.band and r.band.high), 12, ink.dim, bg)
+                    self:put(
+                        left - 12,
+                        y,
+                        status,
+                        12,
+                        status == '充足' and ink.green or ink.amber,
+                        bg
+                    )
+                end
             elseif self.tab == 2 then
                 local s = e.s.arrays[r.address]
                 local b = s.batch
@@ -4582,8 +4635,10 @@ function G:runtime(e, refill)
             self:put(
                 2,
                 h - 3,
-                row.band
-                        and '下限 ' .. exact(row.band.low) .. ' / 目标 ' .. exact(row.band.high) .. ' L'
+                externalRefill and '可用 ' .. exact(e.free[row.id] or 0) .. ' L'
+                    or row.band and '下限 ' .. exact(row.band.low) .. ' / 目标 ' .. exact(
+                        row.band.high
+                    ) .. ' L'
                     or '未设置预缓存',
                 w - 3,
                 ink.dim
@@ -5317,6 +5372,9 @@ files[#files + 1] = {
 local R = {}
 R.__index = R
 function R.new(engine)
+    if engine.cfg.externalRefill then
+        return nil
+    end
     local self = setmetatable({
         e = engine,
         materials = engine.M.byName,

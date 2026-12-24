@@ -145,13 +145,9 @@ local ok, err = xpcall(function()
                 return
             end
             Refill.new(engine)
-            print(
-                '检查通过：'
-                    .. #engine.arrays
-                    .. ' 台阵列，'
-                    .. #cfg.generators
-                    .. ' 台纠缠装置。'
-            )
+            local supply = cfg.externalRefill and '预缓存由外部控制'
+                or #cfg.generators .. ' 台纠缠装置'
+            print('检查通过：' .. #engine.arrays .. ' 台阵列，' .. supply .. '。')
             return
         end
         command = 'run'
@@ -228,7 +224,7 @@ local ok, err = xpcall(function()
             if interrupted then
                 break
             end
-            if engine.ready and engine.recovered then
+            if refill and engine.ready and engine.recovered then
                 refill:tick()
             end
             if stopping and engine:drain() then

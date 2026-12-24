@@ -2,6 +2,9 @@
 local R = {}
 R.__index = R
 function R.new(engine)
+    if engine.cfg.externalRefill then
+        return nil
+    end
     local self = setmetatable({
         e = engine,
         materials = engine.M.byName,

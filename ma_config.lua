@@ -54,6 +54,7 @@ local managedArrayFields = arrayFields(
 C.schema = {
     dev('storage', '共享约束场', 'bec_storage'),
     num('fieldLimit', '约束场强度 L', 1000000000000, 1, 9007199254740991),
+    field('externalRefill', '预缓存控制方式', 'boolean', false),
     field('externalBees', '蜂群切换方式', 'boolean', false),
     num('singularityWait', '算力奇点等待阈值（秒）', 300, 1),
     num('intakeTimeout', '取料超时定位（秒，0 关闭）', 10),
@@ -258,6 +259,10 @@ function C.bindingIds(arrays, feeds)
     return inventoryIds, poolIds
 end
 
+function C.activeBindings(cfg, arrays)
+    return C.bindingIds(cfg.externalBees and {} or arrays, cfg.externalRefill and {} or cfg.feeds)
+end
+
 function C.validate(cfg, component, U, progress)
     if progress then
         progress('校验配置', '检查设备绑定和元件位置')
@@ -269,8 +274,11 @@ function C.validate(cfg, component, U, progress)
     local kinds = {}
     checked.arrays = C.connectedArrays(cfg, component, kinds)
     assert(#checked.arrays > 0, '请连接并启用至少一台观测阵列')
-    local managed = cfg.externalBees and {} or checked.arrays
-    local inventoryIds, poolIds = C.bindingIds(managed, cfg.feeds)
+    -- Keep the saved wiring for switching back, but run only the selected controllers.
+    if cfg.externalRefill then
+        checked.generators, checked.feeds, checked.bands = {}, {}, {}
+    end
+    local inventoryIds, poolIds = C.activeBindings(cfg, checked.arrays)
     local function referenced(records, ids)
         local result = {}
         for _, value in ipairs(records) do
@@ -326,7 +334,9 @@ function C.validate(cfg, component, U, progress)
                     visit(children, x, p .. ' / ' .. (x.id or x.address or i) .. ' / ')
                 end
             elseif f.kind == 'number' then
-                assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
+                if f.key ~= 'fieldLimit' or not cfg.externalRefill then
+                    assert(U.integer(v, f.lo, f.hi), p .. '数值无效')
+                end
             elseif f.kind == 'boolean' then
                 assert(type(v) == 'boolean', p .. '未设置')
             else
@@ -350,7 +360,7 @@ function C.validate(cfg, component, U, progress)
         end
         return index
     end
-    local inv, feeds, pools = byId(checked.inventories), byId(cfg.feeds), byId(checked.beePools)
+    local inv, feeds, pools = byId(checked.inventories), byId(checked.feeds), byId(checked.beePools)
     local nodes, ports, owners, arrays, diodes = {}, {}, {}, {}, {}
     local function face(p)
         return p.transposer .. ':' .. p.side
@@ -398,7 +408,7 @@ function C.validate(cfg, component, U, progress)
             nodes[n.address] = true
         end
     end
-    for _, a in ipairs(managed) do
+    for _, a in ipairs(cfg.externalBees and {} or checked.arrays) do
         local pool = assert(pools[a.beePool], '请选择使用的蜂群池：' .. a.address)
         local boxes = {}
         local load, unload = port(a.loadPort), port(a.unloadPort)
@@ -429,7 +439,7 @@ function C.validate(cfg, component, U, progress)
         end
     end
     local band = {}
-    for _, b in ipairs(cfg.bands) do
+    for _, b in ipairs(checked.bands) do
         assert(
             not band[b.material] and b.high > b.low and b.high <= cfg.fieldLimit,
             '流体重复配置，或预缓存目标不满足：下限 < 目标 ≤ 场强容量'
@@ -437,14 +447,14 @@ function C.validate(cfg, component, U, progress)
         band[b.material] = true
     end
     local gen, assigned = {}, {}
-    for _, g in ipairs(cfg.generators) do
+    for _, g in ipairs(checked.generators) do
         assert(
             feeds[g.feed] and not gen[g.address],
             '纠缠装置重复配置，或未配置对应的预缓存设备'
         )
         gen[g.address], assigned[g.feed] = true, true
     end
-    for _, f in ipairs(cfg.feeds) do
+    for _, f in ipairs(checked.feeds) do
         local ioPort = port(f.io)
         local portFace = face(ioPort)
         assert(
